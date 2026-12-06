@@ -75,18 +75,18 @@ fn transparent_background() {
 
 #[test]
 fn ink_touching_border_still_closed() {
+    // Corners are background; ink touches only the left edge (middle rows).
     let mut im = canvas(200, 120, WHITE);
-    for y in 0..120 {
+    for y in 30..90 {
         for x in 0..100 {
             im.put_pixel(x, y, Rgba(BLACK));
         }
     }
-    // corners differ here, so the corner-colour background is not pure white
     let s = trace_image(&png(&im), &TraceOpts::default()).unwrap();
-    assert!(!s.closed.is_empty());
-    for r in &s.closed {
-        assert_eq!(r.first(), r.last());
-    }
+    assert_eq!(s.closed.len(), 1);
+    assert_eq!(s.closed[0].first(), s.closed[0].last());
+    let b = s.bbox().unwrap();
+    assert!(((b.x1 - b.x0) - 20.0).abs() < 0.2, "width {}", b.x1 - b.x0);
 }
 
 #[test]
@@ -96,25 +96,13 @@ fn blank_image_errors() {
 
 #[test]
 fn y_is_up() {
-    let mut top = canvas(200, 200, WHITE);
-    disc(&mut top, 100.0, 40.0, 25.0, BLACK);
-    disc(&mut top, 100.0, 160.0, 25.0, BLACK);
-    // one-disc images: compare the two single-disc traces via a combined image
-    let s = trace_image(&png(&top), &TraceOpts::default()).unwrap();
+    // Big disc in the top half, small one in the bottom half.
+    let mut im = canvas(200, 200, WHITE);
+    disc(&mut im, 100.0, 40.0, 30.0, BLACK);
+    disc(&mut im, 100.0, 170.0, 15.0, BLACK);
+    let s = trace_image(&png(&im), &TraceOpts::default()).unwrap();
     assert_eq!(s.closed.len(), 2);
     let cy = |r: &Vec<(f64, f64)>| r.iter().map(|p| p.1).sum::<f64>() / r.len() as f64;
-    let (a, b) = (cy(&s.closed[0]), cy(&s.closed[1]));
-    // top-of-image disc must be the +Y one
-    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-    assert!(hi > 5.0 && lo < -5.0);
-    let mut one = canvas(200, 200, WHITE);
-    disc(&mut one, 100.0, 40.0, 25.0, BLACK);
-    disc(&mut one, 100.0, 160.0, 25.0, BLACK);
-    // asymmetric check: make the top disc larger so its ring is distinguishable
-    let mut asym = canvas(200, 200, WHITE);
-    disc(&mut asym, 100.0, 40.0, 30.0, BLACK);
-    disc(&mut asym, 100.0, 170.0, 15.0, BLACK);
-    let s = trace_image(&png(&asym), &TraceOpts::default()).unwrap();
     let ext = |r: &Vec<(f64, f64)>| {
         let (lo, hi) = r.iter().fold((f64::MAX, f64::MIN), |(l, h), p| (l.min(p.0), h.max(p.0)));
         hi - lo

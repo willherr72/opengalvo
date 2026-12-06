@@ -3,7 +3,7 @@
 use crate::geom::{rdp_closed, Pt, Shape};
 use image::imageops::{self, FilterType};
 use image::{GrayImage, RgbaImage};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug)]
 pub struct TraceOpts {
@@ -143,16 +143,16 @@ fn contours(f: &[f32], w: usize, h: usize, level: f32) -> Vec<Vec<(f64, f64)>> {
         let t = (level as f64 - a) / (b - a);
         if vert { (c as f64, r as f64 + t) } else { (c as f64 + t, r as f64) }
     };
-    let mut visited: HashMap<usize, bool> = HashMap::with_capacity(adj.len());
+    let mut visited: HashSet<usize> = HashSet::with_capacity(adj.len());
     let mut keys: Vec<usize> = adj.keys().cloned().collect();
     keys.sort_unstable();
     let mut rings = Vec::new();
     for &s in &keys {
-        if visited.contains_key(&s) {
+        if visited.contains(&s) {
             continue;
         }
         let mut ring = vec![point(s)];
-        visited.insert(s, true);
+        visited.insert(s);
         let (mut prev, mut cur) = (s, adj[&s][0]);
         let mut closed = false;
         while cur != usize::MAX {
@@ -160,7 +160,7 @@ fn contours(f: &[f32], w: usize, h: usize, level: f32) -> Vec<Vec<(f64, f64)>> {
                 closed = true;
                 break;
             }
-            if visited.insert(cur, true).is_some() {
+            if !visited.insert(cur) {
                 break;
             }
             ring.push(point(cur));
@@ -182,7 +182,7 @@ fn contours(f: &[f32], w: usize, h: usize, level: f32) -> Vec<Vec<(f64, f64)>> {
 /// Large inputs: the 8x upscale is reduced so the field stays under ~16 MP.
 /// The blur sigma and minimum-area threshold scale with the factor actually used.
 pub fn trace_image(bytes: &[u8], o: &TraceOpts) -> Result<Shape, String> {
-    if !(o.width_mm > 0.0 && o.width_mm.is_finite()) || !o.level.is_finite() {
+    if !(o.width_mm > 0.0 && o.width_mm.is_finite()) || !(o.level > 0.0 && o.level < 1.0) {
         return Err("invalid trace options".into());
     }
     let (f, w, h, up) = load_field(bytes)?;
