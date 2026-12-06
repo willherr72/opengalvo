@@ -23,6 +23,13 @@ use std::time::{Duration, Instant};
 /// Laser type code the prototype's `red_light` programs (fiber, 0x11).
 const FIBER_CODE: u16 = 0x1100;
 
+/// What `run_mark` streams: disjoint segments, or one connected polyline.
+#[derive(Clone, Copy)]
+enum Work<'a> {
+    Segments(&'a [((u16, u16), (u16, u16))]),
+    Path(&'a [(u16, u16)]),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarkParams {
     pub power_pct: f64,
@@ -204,16 +211,7 @@ impl Machine {
         if segs_mm.is_empty() {
             return Err("no segments to mark".into());
         }
-        if !(p.speed_mm_s > 0.0 && p.speed_mm_s.is_finite()) {
-            return Err(format!("speed must be positive, got {} mm/s", p.speed_mm_s));
-        }
-        let (lo, hi) = self.profile.freq_khz;
-        if !(p.freq_khz >= lo && p.freq_khz <= hi) {
-            return Err(format!("frequency {} kHz is outside {}..={} kHz for {}", p.freq_khz, lo, hi, self.profile.name));
-        }
-        if !p.power_pct.is_finite() {
-            return Err("power must be a number".into());
-        }
+        self.check_params(p)?;
         let mut segs = Vec::with_capacity(segs_mm.len());
         for (i, (a, b)) in segs_mm.iter().enumerate() {
             // NaN would slip past the field check and become (0, 0).
@@ -224,10 +222,51 @@ impl Machine {
             let cb = self.job.mm(b.0, b.1, false).map_err(|e| format!("segment {i} end: {e}"))?;
             segs.push((ca, cb));
         }
-        let byte = power_byte(p.power_pct, &self.profile);
+        let lens: Vec<f64> = segs_mm.iter().map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).collect();
         self.park = segs[0].0;
+        self.start_mark(p, Work::Segments(&segs), &lens, stop)
+    }
+
+    /// Fire the laser along one connected polyline: every leg is lit, with no
+    /// jumps between legs and the run-end dwell only after the last point.
+    /// Same refusals and the same sequence as `mark_segments`; needs at least
+    /// two points.
+    pub fn mark_path(&mut self, points_mm: &[(f64, f64)], p: &MarkParams, stop: &AtomicBool) -> Result<MarkReport, String> {
+        if points_mm.len() < 2 {
+            return Err("a path needs at least two points".into());
+        }
+        self.check_params(p)?;
+        let mut pts = Vec::with_capacity(points_mm.len());
+        for (i, &(x, y)) in points_mm.iter().enumerate() {
+            if !(x.is_finite() && y.is_finite()) {
+                return Err(format!("point {i} has a non-finite coordinate"));
+            }
+            pts.push(self.job.mm(x, y, false).map_err(|e| format!("point {i}: {e}"))?);
+        }
+        let lens: Vec<f64> = points_mm.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).collect();
+        self.park = pts[0];
+        self.start_mark(p, Work::Path(&pts), &lens, stop)
+    }
+
+    fn check_params(&self, p: &MarkParams) -> Result<(), String> {
+        if !(p.speed_mm_s > 0.0 && p.speed_mm_s.is_finite()) {
+            return Err(format!("speed must be positive, got {} mm/s", p.speed_mm_s));
+        }
+        let (lo, hi) = self.profile.freq_khz;
+        if !(p.freq_khz >= lo && p.freq_khz <= hi) {
+            return Err(format!("frequency {} kHz is outside {}..={} kHz for {}", p.freq_khz, lo, hi, self.profile.name));
+        }
+        if !p.power_pct.is_finite() {
+            return Err("power must be a number".into());
+        }
+        Ok(())
+    }
+
+    /// Everything is validated: from here a failure runs `shutdown`.
+    fn start_mark(&mut self, p: &MarkParams, work: Work, lens_mm: &[f64], stop: &AtomicBool) -> Result<MarkReport, String> {
+        let byte = power_byte(p.power_pct, &self.profile);
         self.dirty = true;
-        match self.run_mark(segs_mm, &segs, p, byte, stop) {
+        match self.run_mark(work, lens_mm, p, byte, stop) {
             Ok(r) => Ok(r),
             Err(e) => {
                 self.shutdown();
@@ -236,14 +275,7 @@ impl Machine {
         }
     }
 
-    fn run_mark(
-        &mut self,
-        segs_mm: &[((f64, f64), (f64, f64))],
-        segs: &[((u16, u16), (u16, u16))],
-        p: &MarkParams,
-        byte: u8,
-        stop: &AtomicBool,
-    ) -> Result<MarkReport, String> {
+    fn run_mark(&mut self, work: Work, lens_mm: &[f64], p: &MarkParams, byte: u8, stop: &AtomicBool) -> Result<MarkReport, String> {
         let t0 = Instant::now();
         for b in self.profile.arm_sequence(byte) {
             self.arm_pass(b)?;
@@ -257,18 +289,27 @@ impl Machine {
         let t_stream = Instant::now();
         let (mut vectors, mut total_us, mut stopped) = (0usize, 0u64, false);
         let mut i = 0;
-        while i < segs.len() {
+        let n = lens_mm.len();
+        while i < n {
             if stop.load(Ordering::SeqCst) {
                 stopped = true;
                 break;
             }
             let (mut j, mut acc) = (i, 0.0);
-            while j < segs.len() && (j == i || acc < self.chunk_s) {
-                let ((x0, y0), (x1, y1)) = segs_mm[j];
-                acc += (x1 - x0).hypot(y1 - y0) / p.speed_mm_s;
+            while j < n && (j == i || acc < self.chunk_s) {
+                acc += lens_mm[j] / p.speed_mm_s;
                 j += 1;
             }
-            let e = self.job.segments(&segs[i..j], Speed::MmPerSec(p.speed_mm_s), opts)?;
+            let speed = Speed::MmPerSec(p.speed_mm_s);
+            let e = match work {
+                Work::Segments(segs) => self.job.segments(&segs[i..j], speed, opts)?,
+                // Chunks of one polyline: no jump at the join, and the run-end
+                // dwell only on the final chunk.
+                Work::Path(pts) => {
+                    let o = PathOpts { chained: i > 0, delay: if j == n { opts.delay } else { opts.corner_delay }, ..opts };
+                    self.job.path(&pts[i..=j], None, speed, o)?
+                }
+            };
             vectors += e.commands;
             total_us += e.us;
             i = j;

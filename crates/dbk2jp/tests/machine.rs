@@ -391,3 +391,44 @@ fn stream_is_paced_and_drained_before_silence() {
     let gap = w[o].0.duration_since(t_hdr).as_secs_f64();
     assert!(gap >= 1.6 + 0.3, "laser_off {gap:.3}s after the header; the job takes 1.6 s plus the 0.3 s tail");
 }
+
+#[test]
+fn mark_path_is_one_unbroken_lit_run() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    // Tiny chunks: the polyline is streamed in many writes.
+    m.set_pacing(0.0, 0.01);
+    let pts: Vec<(f64, f64)> = (0..30).map(|i| if i % 2 == 0 { (0.0, 0.0) } else { (5.0, 0.0) }).collect();
+    let r = m.mark_path(&pts, &params(40.0), &AtomicBool::new(false)).unwrap();
+    assert!(!r.stopped);
+    let hdr = tbk_dpss().mark_header(0x66, 30.0, park0());
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let w = ep2(&log);
+    let h = w.iter().position(|b| *b == hdr).expect("header written");
+    let o = h + w[h..].iter().position(|b| *b == off).expect("laser_off");
+    assert!(o - h > 3, "the polyline should span several writes, got {}", o - h - 1);
+    let cmds: Vec<&[u8]> = w[h + 1..o].iter().flat_map(|b| b.chunks(12)).collect();
+    let id = |c: &[u8]| ((c[0] as u16) << 8) | c[1] as u16;
+    let lit: Vec<usize> = (0..cmds.len()).filter(|&i| id(cmds[i]) == 0x0243).collect();
+    assert_eq!(lit.len(), 29, "one lit vector per leg");
+    let (first, last) = (lit[0], *lit.last().unwrap());
+    assert!(
+        !cmds[first..=last].iter().any(|c| id(c) == 0x0241),
+        "no jump may sit between the first and last lit vector"
+    );
+    let p4 = |c: &[u8]| ((c[10] as u16) << 8) | c[11] as u16;
+    assert_eq!(p4(cmds[last]), 100, "the last vector carries the run-end delay");
+    assert!(lit[..lit.len() - 1].iter().all(|&i| p4(cmds[i]) == 0), "no earlier vector carries a delay");
+}
+
+#[test]
+fn mark_path_refuses_bad_input_before_any_write() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    let n = log.lock().unwrap().len();
+    let stop = AtomicBool::new(false);
+    assert!(m.mark_path(&[(0.0, 0.0)], &params(40.0), &stop).is_err());
+    assert!(m.mark_path(&[(0.0, 0.0), (f64::NAN, 0.0)], &params(40.0), &stop).is_err());
+    assert!(m.mark_path(&[(0.0, 0.0), (500.0, 0.0)], &params(40.0), &stop).is_err());
+    assert_eq!(log.lock().unwrap().len(), n);
+}

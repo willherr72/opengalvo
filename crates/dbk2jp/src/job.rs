@@ -85,6 +85,8 @@ pub struct PathOpts {
     pub wiggle_steps: u32,
     /// Run unlit segments at the marking rate instead of at jump speed.
     pub unlit_at_feed: bool,
+    /// The first point is where the previous call ended: emit no entry jump.
+    pub chained: bool,
 }
 
 impl Default for PathOpts {
@@ -99,6 +101,7 @@ impl Default for PathOpts {
             wiggle_pitch: 0,
             wiggle_steps: 16,
             unlit_at_feed: false,
+            chained: false,
         }
     }
 }
@@ -833,7 +836,7 @@ impl Job {
         let f = |p: (i64, i64)| (p.0 as f64, p.1 as f64);
         let mut granted = over;
         let mut cmds: Vec<([u8; 12], u32)> = Vec::new();
-        let mut at: Option<(i64, i64)> = None;
+        let mut at: Option<(i64, i64)> = if o.chained { Some(pts[0]) } else { None };
         let mut phase = 0.0f64;
         let mut warned = false;
         let (mut straight, mut lit_path) = (0.0f64, 0.0f64);

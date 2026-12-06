@@ -21,6 +21,11 @@ use std::time::Duration;
 
 type Seg = ((f64, f64), (f64, f64));
 
+enum Work<'a> {
+    Segments(&'a [Seg]),
+    Path(&'a [(f64, f64)]),
+}
+
 const DEFAULT_CONFIG: &str = "prototype/tbk/machine.json";
 const FREQ_KHZ: f64 = 30.0;
 const HATCH_PITCH_MM: f64 = 0.05;
@@ -76,16 +81,11 @@ fn square_hatch(centre: (f64, f64), side: f64, pitch: f64) -> Vec<Seg> {
         .collect()
 }
 
-/// Back and forth over the kill-test line; each segment starts where the last ended.
-fn kill_line(secs: f64) -> Vec<Seg> {
+/// One polyline back and forth over the kill-test line, so the laser stays lit throughout.
+fn kill_line(secs: f64) -> Vec<(f64, f64)> {
     let pass_s = (LINE_X.1 - LINE_X.0) / LINE_SPEED;
     let n = ((secs / pass_s).ceil() as usize).max(1);
-    (0..n)
-        .map(|i| {
-            let (a, b) = ((LINE_X.0, LINE_Y), (LINE_X.1, LINE_Y));
-            if i % 2 == 0 { (a, b) } else { (b, a) }
-        })
-        .collect()
+    (0..=n).map(|i| (if i % 2 == 0 { LINE_X.0 } else { LINE_X.1 }, LINE_Y)).collect()
 }
 
 fn open_machine(cfg_path: &str) -> Result<Machine, String> {
@@ -114,9 +114,12 @@ fn confirm_fire(power: f64, speed: f64, est_s: f64, what: &str, confirming: &Ato
     Ok(())
 }
 
-fn run_mark(m: &mut Machine, segs: &[Seg], power: f64, speed: f64, stop: &AtomicBool) -> Result<(), String> {
+fn run_mark(m: &mut Machine, work: Work, power: f64, speed: f64, stop: &AtomicBool) -> Result<(), String> {
     let p = MarkParams { power_pct: power, speed_mm_s: speed, freq_khz: FREQ_KHZ };
-    let r = m.mark_segments(segs, &p, stop);
+    let r = match work {
+        Work::Segments(s) => m.mark_segments(s, &p, stop),
+        Work::Path(pts) => m.mark_path(pts, &p, stop),
+    };
     m.shutdown();
     let r = r?;
     println!("done: {} vectors, {:.2} s{}", r.vectors, r.seconds, if r.stopped { " (STOPPED early)" } else { "" });
@@ -230,15 +233,15 @@ fn real_main() -> Result<(), String> {
             let est = segs.iter().map(seg_len).sum::<f64>() / speed;
             confirm_fire(power, speed, est, &format!("{SQUARE_MM} mm hatched square at x +30 mm, {} lines", segs.len()), &confirming)?;
             let mut m = open_machine(&cfg_path)?;
-            run_mark(&mut m, &segs, power, speed, &stop)
+            run_mark(&mut m, Work::Segments(&segs), power, speed, &stop)
         }
         "line" => {
             let secs = num(0, "secs")?;
-            let segs = kill_line(secs);
-            let est = segs.iter().map(seg_len).sum::<f64>() / LINE_SPEED;
+            let pts = kill_line(secs);
+            let est = pts.windows(2).map(|w| seg_len(&(w[0], w[1]))).sum::<f64>() / LINE_SPEED;
             confirm_fire(LINE_POWER, LINE_SPEED, est, "unbroken run over a 10 mm line (kill test)", &confirming)?;
             let mut m = open_machine(&cfg_path)?;
-            run_mark(&mut m, &segs, LINE_POWER, LINE_SPEED, &stop)
+            run_mark(&mut m, Work::Path(&pts), LINE_POWER, LINE_SPEED, &stop)
         }
         other => Err(usage_err(&format!("unknown command `{other}`"))),
     }
