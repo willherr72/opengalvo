@@ -97,3 +97,22 @@ pub fn status_reply(last_cmd: &[u8], encrypt_state: u8) -> Vec<u8> {
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02X}", x)).collect()
 }
+
+/// The 208 mm swapped-axis field used by the golden captures.
+pub fn field_208_swap() -> dbk2jp::Field {
+    dbk2jp::Field { size_mm: 208.0, swap_xy: true, ..dbk2jp::Field::new(208.0) }
+}
+
+/// EP 0x02 payloads of `tests/golden/<name>.golden` (CR-tolerant). For arm
+/// files only arm batches are kept: first command `0211` with P1 = 0x0100
+/// (this drops the `laser_off` batches).
+pub fn golden_ep2(name: &str) -> Vec<String> {
+    let path = format!("{}/tests/golden/{}.golden", env!("CARGO_MANIFEST_DIR"), name);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    text.lines()
+        .map(|l| l.trim())
+        .filter_map(|l| l.strip_prefix("ep2 "))
+        .map(|h| h.trim().to_string())
+        .filter(|h| !name.starts_with("arm_") || (h.len() >= 12 && &h[0..4] == "0211" && &h[8..12] == "0100"))
+        .collect()
+}

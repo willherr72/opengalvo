@@ -22,6 +22,7 @@
 pub mod field;
 pub mod job;
 pub mod laser;
+pub mod profile;
 pub mod protocol;
 pub mod unlock;
 pub mod usb;
