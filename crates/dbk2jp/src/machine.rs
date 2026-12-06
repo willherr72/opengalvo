@@ -32,7 +32,7 @@ enum Work<'a> {
 /// Longest vector the 16-bit duration field holds, in microseconds.
 pub const MAX_VECTOR_US: u32 = 65_535;
 
-/// Vector time queued so far and for the whole job, in seconds.
+/// Lit time queued so far and for the whole job, in seconds (jumps not counted).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkProgress {
     pub sent_s: f64,
@@ -71,7 +71,7 @@ pub struct Machine {
 }
 
 /// Longest lit vector the 16-bit duration field can hold, in seconds.
-const MAX_LEG_S: f64 = 0.065535;
+const MAX_LEG_S: f64 = MAX_VECTOR_US as f64 * 1e-6;
 
 impl Machine {
     /// Unlock the board (error if it does not report state 2, with nothing
@@ -390,8 +390,13 @@ impl Machine {
             if j == n {
                 sent_s = total_s;
             }
+            // A panicking callback must not unwind out of an armed job: drop it,
+            // record a warning, and keep marking so shutdown runs normally.
             if let Some(cb) = self.progress.as_mut() {
-                cb(MarkProgress { sent_s, total_s });
+                if catch_unwind(AssertUnwindSafe(|| cb(MarkProgress { sent_s, total_s }))).is_err() {
+                    self.progress = None;
+                    self.warnings.push("progress callback panicked and was removed; marking continued".into());
+                }
             }
             vectors += e.commands;
             total_us += e.us;

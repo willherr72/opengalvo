@@ -511,23 +511,50 @@ fn three_runs() -> Vec<Vec<(f64, f64)>> {
         .collect()
 }
 
-#[test]
-fn mark_runs_jumps_only_between_runs() {
+fn check_runs_layout(chunk_s: f64) {
     let (b, log) = unlocked();
     let mut m = Machine::open(b, MachineConfig::default()).unwrap();
-    m.set_pacing(0.0, 0.004); // several chunks, some ending mid-run
+    m.set_pacing(0.0, chunk_s);
     let r = m.mark_runs(&three_runs(), &params(40.0), &AtomicBool::new(false)).unwrap();
     assert!(!r.stopped);
     let cmds = run_cmds(&ep2(&log));
     let id = |c: &[u8]| ((c[0] as u16) << 8) | c[1] as u16;
     let p4 = |c: &[u8]| ((c[10] as u16) << 8) | c[11] as u16;
     let lit: Vec<usize> = (0..cmds.len()).filter(|&i| id(&cmds[i]) == 0x0243).collect();
-    assert_eq!(lit.len(), 9);
+    assert_eq!(lit.len(), 9, "chunk_s {chunk_s}");
     let between = cmds[lit[0]..=*lit.last().unwrap()].iter().filter(|c| id(c) == 0x0241).count();
-    assert_eq!(between, 2);
+    assert_eq!(between, 2, "chunk_s {chunk_s}");
     let delayed: Vec<usize> = lit.iter().copied().filter(|&i| p4(&cmds[i]) == 100).collect();
-    assert_eq!(delayed, vec![lit[2], lit[5], lit[8]]);
+    assert_eq!(delayed, vec![lit[2], lit[5], lit[8]], "chunk_s {chunk_s}");
     assert!(lit.iter().all(|&i| p4(&cmds[i]) == 0 || p4(&cmds[i]) == 100));
+}
+
+#[test]
+fn mark_runs_jumps_only_between_runs() {
+    check_runs_layout(0.004); // chunks never span two runs
+    check_runs_layout(0.011); // first chunk covers legs 0-3, ends mid-run 1, is cut back to leg 3
+    check_runs_layout(1.0); // everything in one chunk
+}
+
+#[test]
+fn panicking_progress_callback_cannot_skip_shutdown() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    m.set_pacing(0.0, 0.004);
+    m.set_progress(Some(Box::new(|_| panic!("boom"))));
+    let r = m.mark_runs(&three_runs(), &params(40.0), &AtomicBool::new(false));
+    assert!(r.is_ok());
+    let p = tbk_dpss();
+    let a0 = p.arm_batch(0x00, park0());
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let w = ep2(&log);
+    let hdr = p.mark_header(0x66, 30.0, park0());
+    let h = w.iter().position(|b| *b == hdr).expect("header");
+    let last_a0 = w.iter().rposition(|b| *b == a0).expect("disarm");
+    assert!(last_a0 > h, "disarm after marking");
+    assert_eq!(w.last(), Some(&off), "ends with laser_off");
+    let warns = m.take_warnings();
+    assert!(warns.iter().any(|x| x.contains("callback")), "{warns:?}");
 }
 
 #[test]
