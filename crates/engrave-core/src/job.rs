@@ -1,4 +1,4 @@
-use crate::fill::{hatch, order_runs};
+use crate::fill::{hatch, order_runs, rotated_edges};
 use crate::geom::{split_long, BBox, Pt, Shape, Transform};
 use serde::{Deserialize, Serialize};
 
@@ -118,14 +118,7 @@ fn run_len(r: &[Pt]) -> f64 {
 /// Upper-bound count of hatch runs (even-odd pairs per scan line), without building them.
 /// Returns None if the scan-line count alone exceeds `cap`.
 fn count_hatch_runs(rings: &[Vec<Pt>], pitch: f64, angle_deg: f64, cap: usize) -> Option<usize> {
-    let (s, c) = angle_deg.to_radians().sin_cos();
-    let mut edges: Vec<(f64, f64)> = Vec::new();
-    for r in rings {
-        let rp: Vec<f64> = r.iter().map(|p| -p.0 * s + p.1 * c).collect();
-        for w in rp.windows(2) {
-            edges.push((w[0].min(w[1]), w[0].max(w[1])));
-        }
-    }
+    let edges: Vec<(f64, f64)> = rotated_edges(rings, angle_deg).iter().map(|e| (e.1.min(e.3), e.1.max(e.3))).collect();
     let ymin = edges.iter().fold(f64::INFINITY, |a, e| a.min(e.0));
     let ymax = edges.iter().fold(f64::NEG_INFINITY, |a, e| a.max(e.1));
     if edges.is_empty() {
