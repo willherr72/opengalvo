@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.node.json",
+    "build:watchdog": "node scripts/build-watchdog.mjs",
     "tauri": "tauri",
     "test": "vitest run"
   },
