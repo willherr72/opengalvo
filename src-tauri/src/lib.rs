@@ -66,15 +66,15 @@ fn stop_frame(st: tauri::State<AppState>) -> Result<(), String> {
 
 #[tauri::command(async)]
 fn dry_run(st: tauri::State<AppState>, items: Vec<Item>) -> Result<(), String> {
-    let job = compile(&items, &limits::job_limits(&st.store.machine()))?;
-    let runs: Vec<Vec<Pt>> = job.passes.into_iter().flat_map(|p| p.runs).collect();
-    st.device.send(Cmd::DryRun(runs))
+    st.device.send_job(|| {
+        let job = compile(&items, &limits::job_limits(&st.store.machine()))?;
+        Ok(Cmd::DryRun(job.passes.into_iter().flat_map(|p| p.runs).collect()))
+    })
 }
 
 #[tauri::command(async)]
 fn fire(st: tauri::State<AppState>, items: Vec<Item>) -> Result<(), String> {
-    let job = compile(&items, &limits::job_limits(&st.store.machine()))?;
-    st.device.send(Cmd::Fire(job))
+    st.device.send_job(|| Ok(Cmd::Fire(compile(&items, &limits::job_limits(&st.store.machine()))?)))
 }
 
 #[tauri::command]
