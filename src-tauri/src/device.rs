@@ -82,6 +82,20 @@ pub struct Device {
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Gives the claim back if dropped while armed (build error or panic).
+struct ClaimGuard<'a> {
+    dev: &'a Device,
+    armed: bool,
+}
+
+impl Drop for ClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.dev.release();
+        }
+    }
+}
+
 /// Holds the machine while an activity runs. If the activity panics, Drop
 /// runs the shutdown and parks its warnings where `panicked` can read them.
 struct Guard {
@@ -196,13 +210,16 @@ impl Device {
     /// epoch read before the build. A build error releases the claim.
     pub fn send_job(&self, build: impl FnOnce() -> Result<Cmd, String>) -> Result<(), String> {
         let epoch = self.claim()?;
-        match build() {
-            Ok(c) => self.send_at(c, epoch),
-            Err(e) => {
-                self.release();
-                Err(e)
-            }
-        }
+        // Releases the claim if `build` errors or panics (e.g. inside compile).
+        let mut guard = ClaimGuard { dev: self, armed: true };
+        let c = build()?;
+        let r = self.send_at(c, epoch);
+        guard.armed = false; // the worker owns the claim now (send_at releases on failure)
+        r
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 
     /// Queue a command. Job commands claim the laser themselves.
@@ -218,7 +235,7 @@ impl Device {
     /// Queue `c` stamped with `epoch` (job commands must hold the claim).
     /// Stop-like commands (and any job while framing) also raise the stop flag
     /// so a blocked trace or mark returns at once.
-    pub fn send_at(&self, c: Cmd, epoch: u64) -> Result<(), String> {
+    fn send_at(&self, c: Cmd, epoch: u64) -> Result<(), String> {
         let activity = self.status().activity;
         let job = matches!(c, Cmd::Fire(_) | Cmd::DryRun(_) | Cmd::OrientTrace);
         match &c {
@@ -228,9 +245,12 @@ impl Device {
                 self.request_stop();
             }
             // A frame request must not queue up behind a running job.
-            Cmd::Frame(_) | Cmd::StopFrame if self.busy.load(Ordering::SeqCst) => return Ok(()),
+            Cmd::Frame(_) if self.busy.load(Ordering::SeqCst) => return Ok(()),
+            // "Stop framing" must not kill a firing job (or one about to start),
+            // but does end framing, a dry run and the orient trace.
+            Cmd::StopFrame if matches!(activity, Activity::Firing { .. }) || (self.busy.load(Ordering::SeqCst) && activity == Activity::Idle) => return Ok(()),
             Cmd::Watchdog(_) => {}
-            _ if matches!(activity, Activity::Framing) => self.stop.store(true, Ordering::SeqCst),
+            _ if matches!(activity, Activity::Framing | Activity::DryRun) => self.stop.store(true, Ordering::SeqCst),
             _ => {}
         }
         let epoch = if matches!(c, Cmd::Stop | Cmd::Disconnect | Cmd::Quit) { self.epoch.load(Ordering::SeqCst) } else { epoch };
@@ -977,6 +997,34 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(marks(&r), 1);
         r.dev.request_stop();
+        assert!(r.dev.quit_and_join(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn panic_while_compiling_releases_the_claim() {
+        let r = rig();
+        r.ready();
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| r.dev.send_job(|| -> Result<Cmd, String> { panic!("compile blew up") })));
+        assert!(res.is_err());
+        assert!(!r.dev.is_busy());
+        assert!(r.dev.send(Cmd::Fire(job_of(vec![(vec![(0.0, 0.0), (0.5, 0.0)], 1)]))).is_ok());
+        r.wait("done", |e| e.iter().any(|x| matches!(x, DeviceEvent::Done { stopped: false, .. })));
+        assert!(r.dev.quit_and_join(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn stop_frame_ends_a_dry_run_and_orient_trace() {
+        let r = rig();
+        r.ready();
+        r.dev.send(Cmd::DryRun(square())).unwrap();
+        r.wait("dry run", |e| activity_seq(e).contains(&Activity::DryRun));
+        r.dev.send(Cmd::StopFrame).unwrap();
+        r.wait("idle", |_| r.dev.status().activity == Activity::Idle && !r.dev.is_busy());
+        r.dev.send(Cmd::OrientTrace).unwrap();
+        r.wait("orient", |_| r.dev.status().activity == Activity::Framing);
+        r.dev.send(Cmd::StopFrame).unwrap();
+        r.wait("idle2", |_| r.dev.status().activity == Activity::Idle && !r.dev.is_busy());
+        assert!(r.errors().is_empty(), "{:?}", r.errors());
         assert!(r.dev.quit_and_join(Duration::from_secs(10)));
     }
 }

@@ -98,7 +98,7 @@ fn get_machine(st: tauri::State<AppState>) -> MachineConfig {
 #[tauri::command(async)]
 fn save_machine(st: tauri::State<AppState>, config: MachineConfig) -> Result<(), String> {
     let s = st.device.status();
-    if matches!(s.activity, device::Activity::Firing { .. } | device::Activity::DryRun) {
+    if st.device.is_busy() || matches!(s.activity, device::Activity::Firing { .. } | device::Activity::DryRun) {
         return Err("Stop the running job before changing the machine settings".into());
     }
     st.store.save_machine(&config)?;
