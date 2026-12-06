@@ -36,6 +36,17 @@ Options > List All Devices, pick the `SEA-LASER` (`04B4:1004`) device, select
 WinUSB, Replace Driver. (This replaces the vendor driver; vendor software that
 needs it will stop seeing the board until you switch back.)
 
+## Hardware smoke test
+
+Before any UI work, the Rust driver is proven on the real machine with a small
+CLI. The step-by-step checklist (goggles, order of tests, what to record) is in
+[`docs/hardware-smoke-test.md`](docs/hardware-smoke-test.md).
+
+```
+cargo build -p dbk2jp --release --bin opengalvo-smoke
+cargo run -p dbk2jp --release --bin opengalvo-smoke -- status
+```
+
 ## Safety
 
 These are Class 4 lasers. The DPSS source above emits invisible 1064 nm light

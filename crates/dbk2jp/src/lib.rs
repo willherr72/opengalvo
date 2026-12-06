@@ -16,8 +16,8 @@
 //! configures a job goes inline in the EP 0x02 batch ahead of the vectors. The
 //! board ACKs parameter commands sent on EP 0x06 and then silently ignores them.
 //!
-//! See API.md for the full surface and DBK2JP_PROTOCOL.md for the reverse
-//! engineering behind it.
+//! The upstream CtrlBSL repository (<https://github.com/gamerpaddy/CtrlBSL>)
+//! has the full API notes and the protocol write-up; they are not vendored here.
 
 pub mod config;
 pub mod field;
