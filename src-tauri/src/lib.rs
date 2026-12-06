@@ -2,6 +2,7 @@ pub mod device;
 pub mod geometry;
 pub mod limits;
 pub mod store;
+pub mod usbwatch;
 pub mod watchdog;
 
 use device::{Cmd, Device, DeviceEvent, DeviceStatus};
@@ -22,6 +23,8 @@ struct AppState {
     wd: Arc<Mutex<Option<Watchdog>>>,
     wd_stop: Arc<AtomicBool>,
     closing: AtomicBool,
+    /// OS USB plug/unplug notifications (None: the device thread polls instead).
+    _usb: Option<usbwatch::UsbWatch>,
 }
 
 fn emit_event(app: &tauri::AppHandle, ev: DeviceEvent) {
@@ -189,7 +192,18 @@ pub fn run() {
                     }
                 });
             }
-            app.manage(AppState { device, store, wd, wd_stop, closing: AtomicBool::new(false) });
+            // Learn about an unplugged laser from the OS; poll only if that fails.
+            let h = app.handle().clone();
+            let usb = usbwatch::watch(dbk2jp::VID, dbk2jp::PID, move |removed| {
+                if let Some(st) = h.try_state::<AppState>() {
+                    st.device.usb_changed(removed);
+                }
+            });
+            match &usb {
+                Ok(_) => device.set_idle_poll(None),
+                Err(e) => eprintln!("opengalvo: {e}; polling the laser for unplugs instead"),
+            }
+            app.manage(AppState { device, store, wd, wd_stop, closing: AtomicBool::new(false), _usb: usb.ok() });
             Ok(())
         })
         .on_window_event(|window, event| {

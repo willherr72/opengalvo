@@ -22,9 +22,11 @@ pub const WATCHDOG_MSG: &str = if cfg!(debug_assertions) {
 };
 const RED_SPEED_MM_S: f64 = 400.0;
 const ORIENT_MAX: Duration = Duration::from_secs(20);
-/// How often an idle, connected board is asked whether it is still there.
-const PING_EVERY: Duration = Duration::from_secs(1);
-/// Consecutive unanswered pings before the board counts as lost (one missed
+/// Fallback when the OS cannot report USB plug/unplug events: how often an
+/// idle, connected board is asked whether it is still there. With events
+/// (`set_idle_poll(None)`) an idle board sees no USB traffic at all.
+const DEFAULT_IDLE_POLL: Duration = Duration::from_secs(1);
+/// Unanswered pings in a row before the board counts as lost (one missed
 /// reply can be a hiccup; an unplugged board fails every time).
 const PING_MISSES: u32 = 2;
 const LOST_MSG: &str = "Connection to the laser was lost (USB unplugged or laser powered off). Plug it back in and press Connect.";
@@ -59,6 +61,8 @@ pub enum Cmd {
     Quit,
     /// Internal: the watchdog supervisor reports the child's health.
     Watchdog(bool),
+    /// Internal: the OS saw a laser board (same USB id) arrive or leave.
+    UsbChanged { removed: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +94,8 @@ pub struct Device {
     status: Arc<Mutex<DeviceStatus>>,
     stop: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
+    /// Idle liveness poll period in ms; 0 = off (USB events are used instead).
+    idle_poll_ms: Arc<AtomicU64>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -163,6 +169,7 @@ impl Device {
         let epoch = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(false));
         let disarm_failed = Arc::new(AtomicBool::new(false));
+        let idle_poll_ms = Arc::new(AtomicU64::new(DEFAULT_IDLE_POLL.as_millis() as u64));
         let emit: Emit = Arc::new(Mutex::new(Box::new(events)));
         let (ptx, prx) = mpsc::channel::<DeviceEvent>();
         let fwd_emit = emit.clone();
@@ -189,12 +196,25 @@ impl Device {
             progress_tx: ptx,
             progress_ctx: Arc::new(Mutex::new((0, 0))),
             ping_misses: 0,
+            idle_poll_ms: idle_poll_ms.clone(),
         };
         let handle = std::thread::spawn(move || {
             worker.run();
             let _ = forwarder.join();
         });
-        Device { tx: Mutex::new(tx), epoch, busy, disarm_failed, status, stop, quitting, handle: Mutex::new(Some(handle)) }
+        Device { tx: Mutex::new(tx), epoch, busy, disarm_failed, status, stop, quitting, idle_poll_ms, handle: Mutex::new(Some(handle)) }
+    }
+
+    /// How an idle, connected board is checked for unplugging: `Some(period)`
+    /// polls it, `None` relies on `usb_changed` events from the OS.
+    pub fn set_idle_poll(&self, every: Option<Duration>) {
+        let ms = every.map_or(0, |d| d.as_millis().max(1) as u64);
+        self.idle_poll_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// The OS reports a laser board arriving or leaving: check the one we hold.
+    pub fn usb_changed(&self, removed: bool) {
+        let _ = self.send(Cmd::UsbChanged { removed });
     }
 
     /// Cancel everything running or queued: bump the epoch, then raise the flag.
@@ -261,7 +281,7 @@ impl Device {
             // "Stop framing" must not kill a firing job (or one about to start),
             // but does end framing, a dry run and the orient trace.
             Cmd::StopFrame if matches!(activity, Activity::Firing { .. }) || (self.busy.load(Ordering::SeqCst) && activity == Activity::Idle) => return Ok(()),
-            Cmd::Watchdog(_) => {}
+            Cmd::Watchdog(_) | Cmd::UsbChanged { .. } => {}
             _ if matches!(activity, Activity::Framing | Activity::DryRun) => self.stop.store(true, Ordering::SeqCst),
             _ => {}
         }
@@ -323,6 +343,7 @@ struct Worker {
     progress_ctx: Arc<Mutex<(usize, usize)>>,
     /// Unanswered idle pings in a row.
     ping_misses: u32,
+    idle_poll_ms: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -332,7 +353,7 @@ impl Worker {
                 Some(c) => c,
                 // Connected and idle: wake up now and then to check the board
                 // is still there, so an unplug shows up without a command.
-                None if self.machine.is_some() => match self.rx.recv_timeout(PING_EVERY) {
+                None if self.machine.is_some() && self.idle_poll().is_some() => match self.rx.recv_timeout(self.idle_poll().unwrap()) {
                     Ok(c) => c,
                     Err(RecvTimeoutError::Timeout) => {
                         self.ping();
@@ -357,10 +378,39 @@ impl Worker {
         self.drop_machine(true);
     }
 
-    /// Idle liveness check: after `PING_MISSES` unanswered status queries in a
-    /// row the board is treated as unplugged and the UI is told.
+    fn idle_poll(&self) -> Option<Duration> {
+        match self.idle_poll_ms.load(Ordering::SeqCst) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
+    }
+
+    fn ping_once(&mut self) -> bool {
+        catch_unwind(AssertUnwindSafe(|| self.machine.as_mut().map_or(true, |m| m.ping()))).unwrap_or(false)
+    }
+
+    /// A board like ours left the bus: is it the one we hold? Ask it up to
+    /// `PING_MISSES` times; no answer at all means it is gone.
+    fn usb_removed(&mut self) {
+        if self.machine.is_none() {
+            return;
+        }
+        for i in 0..PING_MISSES {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if self.ping_once() {
+                return;
+            }
+        }
+        self.ping_misses = 0;
+        self.usb_fail(LOST_MSG.to_string(), Vec::new());
+    }
+
+    /// Idle liveness poll (fallback): after `PING_MISSES` unanswered status
+    /// queries in a row the board is treated as unplugged and the UI is told.
     fn ping(&mut self) {
-        let alive = catch_unwind(AssertUnwindSafe(|| self.machine.as_mut().map_or(true, |m| m.ping()))).unwrap_or(false);
+        let alive = self.ping_once();
         if alive {
             self.ping_misses = 0;
             return;
@@ -520,6 +570,9 @@ impl Worker {
             Cmd::DryRun(runs) => self.trace(runs, Activity::DryRun, true, e),
             Cmd::Fire(job) => self.fire(job, e),
             Cmd::OrientTrace => self.orient(e),
+            Cmd::UsbChanged { removed: true } => self.usb_removed(),
+            // A board arriving changes nothing until the user presses Connect.
+            Cmd::UsbChanged { removed: false } => {}
             // The flag was already raised by `send`; whatever was running has ended.
             Cmd::StopFrame | Cmd::Stop => {}
             Cmd::Quit => {}
@@ -931,6 +984,40 @@ mod tests {
         r.dev.send(Cmd::Connect).unwrap();
         r.wait("reconnected", |_| r.dev.status().connected);
         let _ = r.dev.quit_and_join(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn usb_removal_event_disconnects_without_polling() {
+        let r = rig();
+        r.dev.set_idle_poll(None);
+        r.ready();
+        r.failing.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(r.dev.status().connected, "with polling off, nothing touches USB while idle");
+        r.dev.usb_changed(true);
+        r.wait("disconnected", |_| !r.dev.status().connected);
+        assert!(r.errors().iter().any(|m| m.contains("was lost")));
+        let _ = r.dev.quit_and_join(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn usb_events_for_a_live_board_change_nothing() {
+        let r = rig();
+        r.dev.set_idle_poll(None);
+        r.ready();
+        r.dev.send(Cmd::Frame(square())).unwrap();
+        r.wait("framing", |_| r.dev.status().activity == Activity::Framing);
+        r.dev.usb_changed(false);
+        r.dev.usb_changed(true);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(r.dev.status().activity, Activity::Framing, "a USB event must not stop the frame");
+        r.dev.send(Cmd::StopFrame).unwrap();
+        r.wait("idle", |_| r.dev.status().activity == Activity::Idle);
+        r.dev.usb_changed(true);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(r.dev.status().connected, "the board still answers");
+        assert!(r.errors().is_empty(), "{:?}", r.errors());
+        assert!(r.dev.quit_and_join(Duration::from_secs(10)));
     }
 
     #[test]

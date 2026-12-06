@@ -95,7 +95,12 @@ Goggles on, lid closed, black-marker cardboard on the bed.
     current is still up 10 s after the kill, run `opengalvo-smoke off`
     immediately (see step 5).
     - Result: current back to idle after ____ s; watchdog.log shows shutdown: yes / no
+12. **Unplug while idle**: connected and idle, pull the laser's USB cable.
+    Within about a second the app shows Disconnected with a "connection to
+    the laser was lost" message. Plug it back in and click Connect: it
+    connects again.
+    - Result: ______
 
 ## Sign-off
 
-All eleven steps pass: ______ (date, initials). 
+All twelve steps pass: ______ (date, initials). 
