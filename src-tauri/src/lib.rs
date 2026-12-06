@@ -1,13 +1,215 @@
+pub mod device;
+pub mod limits;
+pub mod store;
+pub mod watchdog;
+
+use device::{Cmd, Device, DeviceEvent, DeviceStatus};
+use dbk2jp::{Board, Machine, MachineConfig};
+use engrave_core::{compile, Item, Pt};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use store::{Preset, Store};
+use tauri::{Emitter, Manager, WindowEvent};
+use watchdog::Watchdog;
+
+struct AppState {
+    device: Device,
+    store: Store,
+    wd: Arc<Mutex<Option<Watchdog>>>,
+    wd_stop: Arc<AtomicBool>,
+    closing: AtomicBool,
+}
+
+fn emit_event(app: &tauri::AppHandle, ev: DeviceEvent) {
+    let _ = match ev {
+        DeviceEvent::Status(s) => app.emit("device://status", s),
+        DeviceEvent::Progress { sent_s, total_s, pass, passes } => {
+            app.emit("device://progress", json!({ "sent_s": sent_s, "total_s": total_s, "pass": pass, "passes": passes }))
+        }
+        DeviceEvent::Done { stopped, warnings } => app.emit("device://done", json!({ "stopped": stopped, "warnings": warnings })),
+        DeviceEvent::Error(m) => app.emit("device://error", m),
+    };
+}
+
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn connect(st: tauri::State<AppState>) -> Result<(), String> {
+    st.device.send(Cmd::Connect)
+}
+
+#[tauri::command]
+fn disconnect(st: tauri::State<AppState>) -> Result<(), String> {
+    st.device.send(Cmd::Disconnect)
+}
+
+#[tauri::command]
+fn device_status(st: tauri::State<AppState>) -> DeviceStatus {
+    st.device.status()
+}
+
+#[tauri::command]
+fn frame(st: tauri::State<AppState>, loops: Vec<Vec<Pt>>) -> Result<(), String> {
+    st.device.send(Cmd::Frame(loops))
+}
+
+#[tauri::command]
+fn stop_frame(st: tauri::State<AppState>) -> Result<(), String> {
+    st.device.send(Cmd::StopFrame)
+}
+
+#[tauri::command]
+fn dry_run(st: tauri::State<AppState>, items: Vec<Item>) -> Result<(), String> {
+    let job = compile(&items, &limits::job_limits(&st.store.machine()))?;
+    let runs: Vec<Vec<Pt>> = job.passes.into_iter().flat_map(|p| p.runs).collect();
+    st.device.send(Cmd::DryRun(runs))
+}
+
+#[tauri::command]
+fn fire(st: tauri::State<AppState>, items: Vec<Item>) -> Result<(), String> {
+    let job = compile(&items, &limits::job_limits(&st.store.machine()))?;
+    st.device.send(Cmd::Fire(job))
+}
+
+#[tauri::command]
+fn orient_trace(st: tauri::State<AppState>) -> Result<(), String> {
+    st.device.send(Cmd::OrientTrace)
+}
+
+/// Sets the shared flag directly so a blocked mark or trace sees it at once.
+#[tauri::command]
+fn stop(st: tauri::State<AppState>) -> Result<(), String> {
+    st.device.stop_flag().store(true, Ordering::SeqCst);
+    st.device.send(Cmd::Stop)
+}
+
+#[tauri::command]
+fn get_machine(st: tauri::State<AppState>) -> MachineConfig {
+    st.store.machine()
+}
+
+#[tauri::command]
+fn save_machine(st: tauri::State<AppState>, config: MachineConfig) -> Result<(), String> {
+    st.store.save_machine(&config)
+}
+
+#[tauri::command]
+fn get_presets(st: tauri::State<AppState>) -> Vec<Preset> {
+    st.store.presets()
+}
+
+#[tauri::command]
+fn save_presets(st: tauri::State<AppState>, presets: Vec<Preset>) -> Result<(), String> {
+    st.store.save_presets(&presets)
+}
+
+/// One supervision step: ping, and restart the watchdog once if it died.
+fn supervise(wd: &mut Option<Watchdog>, exe: &Option<PathBuf>, cfg: &std::path::Path, restarted: &mut bool) -> bool {
+    if wd.as_mut().map_or(false, |w| w.alive() && w.ping()) {
+        return true;
+    }
+    if wd.is_some() && !*restarted {
+        *restarted = true;
+        if let Some(mut w) = wd.take() {
+            w.kill();
+        }
+        if let Some(exe) = exe {
+            *wd = Watchdog::start(exe, cfg).ok();
+        }
+        return wd.as_mut().map_or(false, |w| w.alive());
+    }
+    false
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![app_version])
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            let store = Store::new(dir.clone());
+            let cfg_path = store.machine_path();
+            // The watchdog reads this file, so make sure it exists.
+            if !cfg_path.exists() {
+                store.save_machine(&store.machine())?;
+            }
+            let handle = app.handle().clone();
+            let opener: device::Opener = Box::new(|cfg| {
+                let board = Board::open(0).map_err(|e| e.to_string())?;
+                Machine::open(board, cfg.clone())
+            });
+            let device = Device::spawn(Store::new(dir), move |ev| emit_event(&handle, ev), opener);
+
+            let exe = watchdog::find_exe();
+            let wd = Arc::new(Mutex::new(exe.as_ref().and_then(|e| Watchdog::start(e, &cfg_path).ok())));
+            let wd_stop = Arc::new(AtomicBool::new(false));
+            {
+                let (wd, stop, exe) = (wd.clone(), wd_stop.clone(), exe.clone());
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    let mut restarted = false;
+                    while !stop.load(Ordering::SeqCst) {
+                        let ok = {
+                            let mut g = wd.lock().unwrap_or_else(|p| p.into_inner());
+                            supervise(&mut g, &exe, &cfg_path, &mut restarted)
+                        };
+                        if let Some(st) = h.try_state::<AppState>() {
+                            st.device.set_watchdog(ok);
+                        }
+                        for _ in 0..20 {
+                            if stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                });
+            }
+            app.manage(AppState { device, store, wd, wd_stop, closing: AtomicBool::new(false) });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let app = window.app_handle().clone();
+                std::thread::spawn(move || {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if st.closing.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        st.device.quit_and_join();
+                        st.wd_stop.store(true, Ordering::SeqCst);
+                        let w = st.wd.lock().unwrap_or_else(|p| p.into_inner()).take();
+                        if let Some(w) = w {
+                            w.bye();
+                        }
+                    }
+                    app.exit(0);
+                });
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_version,
+            connect,
+            disconnect,
+            device_status,
+            frame,
+            stop_frame,
+            dry_run,
+            fire,
+            orient_trace,
+            stop,
+            get_machine,
+            save_machine,
+            get_presets,
+            save_presets
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

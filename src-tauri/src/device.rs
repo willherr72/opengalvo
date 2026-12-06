@@ -1,0 +1,672 @@
+//! The device thread: owns the `Machine`, runs every activity, enforces the
+//! safety rules (watchdog, check-before-fire, stop, shutdown on quit).
+
+use crate::store::Store;
+use dbk2jp::{Machine, MachineConfig, MarkParams, MarkProgress};
+use engrave_core::{CompiledJob, Pt};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+pub const WATCHDOG_MSG: &str = "Safety watchdog not running \u{2014} build it with `cargo build -p watchdog`";
+const RED_SPEED_MM_S: f64 = 400.0;
+const ORIENT_MAX: Duration = Duration::from_secs(20);
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind")]
+pub enum Activity {
+    Idle,
+    Framing,
+    DryRun,
+    Firing { pass: usize, passes: usize },
+    Grid,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct DeviceStatus {
+    pub connected: bool,
+    pub activity: Activity,
+    pub watchdog: bool,
+    pub message: Option<String>,
+    pub profile: String,
+}
+
+pub enum Cmd {
+    Connect,
+    Disconnect,
+    Frame(Vec<Vec<Pt>>),
+    StopFrame,
+    DryRun(Vec<Vec<Pt>>),
+    Fire(CompiledJob),
+    OrientTrace,
+    Stop,
+    Quit,
+    /// Internal: the watchdog supervisor reports the child's health.
+    Watchdog(bool),
+}
+
+#[derive(Clone, Debug)]
+pub enum DeviceEvent {
+    Status(DeviceStatus),
+    /// `pass`/`passes` count repeats (1-based current pass, total repeats).
+    Progress { sent_s: f64, total_s: f64, pass: usize, passes: usize },
+    Done { stopped: bool, warnings: Vec<String> },
+    Error(String),
+}
+
+pub type Opener = Box<dyn Fn(&MachineConfig) -> Result<Machine, String> + Send>;
+
+pub struct Device {
+    tx: Mutex<Sender<Cmd>>,
+    status: Arc<Mutex<DeviceStatus>>,
+    stop: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+type Emit = Arc<Mutex<Box<dyn Fn(DeviceEvent) + Send>>>;
+
+impl Device {
+    pub fn spawn(store: Store, events: impl Fn(DeviceEvent) + Send + 'static, opener: Opener) -> Device {
+        let (tx, rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(DeviceStatus {
+            connected: false,
+            activity: Activity::Idle,
+            watchdog: false,
+            message: None,
+            profile: store.machine().profile,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let quitting = Arc::new(AtomicBool::new(false));
+        let emit: Emit = Arc::new(Mutex::new(Box::new(events)));
+        let (ptx, prx) = mpsc::channel::<DeviceEvent>();
+        let fwd_emit = emit.clone();
+        let forwarder = std::thread::spawn(move || {
+            for ev in prx {
+                (fwd_emit.lock().unwrap_or_else(|p| p.into_inner()))(ev);
+            }
+        });
+        let worker = Worker {
+            rx,
+            pending: None,
+            store,
+            opener,
+            machine: None,
+            status: status.clone(),
+            stop: stop.clone(),
+            quitting: quitting.clone(),
+            emit,
+            progress_tx: ptx,
+            progress_ctx: Arc::new(Mutex::new((0, 0))),
+        };
+        let handle = std::thread::spawn(move || {
+            worker.run();
+            let _ = forwarder.join();
+        });
+        Device { tx: Mutex::new(tx), status, stop, quitting, handle: Mutex::new(Some(handle)) }
+    }
+
+    /// Queue a command. Stop-like commands (and any command while framing)
+    /// also raise the stop flag so a blocked trace or mark returns at once.
+    pub fn send(&self, c: Cmd) -> Result<(), String> {
+        let activity = self.status().activity;
+        match &c {
+            Cmd::Stop | Cmd::Disconnect => self.stop.store(true, Ordering::SeqCst),
+            Cmd::Quit => {
+                self.quitting.store(true, Ordering::SeqCst);
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            // A frame request must not queue up behind a running job.
+            Cmd::Frame(_) | Cmd::StopFrame if matches!(activity, Activity::Firing { .. }) => return Ok(()),
+            Cmd::Watchdog(_) => {}
+            _ if matches!(activity, Activity::Framing | Activity::DryRun) => self.stop.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        self.tx.lock().unwrap_or_else(|p| p.into_inner()).send(c).map_err(|_| "device thread is not running".to_string())
+    }
+
+    /// Report the watchdog child's health (Fire and DryRun need it).
+    pub fn set_watchdog(&self, ok: bool) {
+        let _ = self.send(Cmd::Watchdog(ok));
+    }
+
+    pub fn status(&self) -> DeviceStatus {
+        self.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The flag the Tauri `stop` command sets directly.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    /// Quit: stop any activity, shut the laser down, wait for the thread.
+    pub fn quit_and_join(&self) {
+        let _ = self.send(Cmd::Quit);
+        if let Some(h) = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct Worker {
+    rx: Receiver<Cmd>,
+    pending: Option<Cmd>,
+    store: Store,
+    opener: Opener,
+    machine: Option<Machine>,
+    status: Arc<Mutex<DeviceStatus>>,
+    stop: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
+    emit: Emit,
+    progress_tx: Sender<DeviceEvent>,
+    /// (current pass, total passes) for progress events.
+    progress_ctx: Arc<Mutex<(usize, usize)>>,
+}
+
+impl Worker {
+    fn run(mut self) {
+        loop {
+            let cmd = match self.pending.take() {
+                Some(c) => c,
+                None => match self.rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                },
+            };
+            if matches!(cmd, Cmd::Quit) {
+                break;
+            }
+            self.handle(cmd);
+        }
+        self.drop_machine(true);
+    }
+
+    fn emit(&self, ev: DeviceEvent) {
+        (self.emit.lock().unwrap_or_else(|p| p.into_inner()))(ev);
+    }
+
+    fn set(&self, f: impl FnOnce(&mut DeviceStatus)) {
+        let s = {
+            let mut g = self.status.lock().unwrap_or_else(|p| p.into_inner());
+            f(&mut g);
+            g.clone()
+        };
+        self.emit(DeviceEvent::Status(s));
+    }
+
+    fn set_activity(&self, a: Activity) {
+        self.set(|s| s.activity = a);
+    }
+
+    /// Clear the stop flag for a new activity, unless a quit is on its way.
+    fn clear_stop(&self) {
+        self.stop.store(self.quitting.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// True when another command is already waiting (it is kept in `pending`).
+    fn peek(&mut self) -> Option<&Cmd> {
+        if self.pending.is_none() {
+            self.pending = self.rx.try_recv().ok();
+        }
+        self.pending.as_ref()
+    }
+
+    fn superseded(&mut self) -> bool {
+        matches!(self.peek(), Some(Cmd::Frame(_) | Cmd::OrientTrace | Cmd::DryRun(_) | Cmd::Fire(_)))
+    }
+
+    fn drop_machine(&mut self, report: bool) {
+        if let Some(mut m) = self.machine.take() {
+            m.shutdown();
+            let w = m.take_warnings();
+            if report && !w.is_empty() {
+                self.emit(DeviceEvent::Error(w.join("; ")));
+            }
+        }
+        self.set(|s| {
+            s.connected = false;
+            s.activity = Activity::Idle;
+        });
+    }
+
+    /// A transport failure: the machine is gone, say so.
+    fn usb_fail(&mut self, e: String) {
+        self.machine = None;
+        self.set(|s| {
+            s.connected = false;
+            s.activity = Activity::Idle;
+            s.message = Some(e.clone());
+        });
+        self.emit(DeviceEvent::Error(e));
+    }
+
+    fn refuse(&self, msg: &str) {
+        self.emit(DeviceEvent::Error(msg.to_string()));
+    }
+
+    fn ready(&self, needs_watchdog: bool) -> Result<(), &'static str> {
+        let s = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.connected || self.machine.is_none() {
+            return Err("Not connected to the laser");
+        }
+        if needs_watchdog && !s.watchdog {
+            return Err(WATCHDOG_MSG);
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Connect => self.connect(),
+            Cmd::Disconnect => self.drop_machine(true),
+            Cmd::Watchdog(ok) => {
+                if self.status.lock().unwrap_or_else(|p| p.into_inner()).watchdog != ok {
+                    self.set(|s| s.watchdog = ok);
+                }
+            }
+            Cmd::Frame(loops) => self.trace(loops, Activity::Framing, false),
+            Cmd::DryRun(runs) => self.trace(runs, Activity::DryRun, true),
+            Cmd::Fire(job) => self.fire(job),
+            Cmd::OrientTrace => self.orient(),
+            // The flag was already raised by `send`; whatever was running has ended.
+            Cmd::StopFrame | Cmd::Stop => {}
+            Cmd::Quit => {}
+        }
+    }
+
+    fn connect(&mut self) {
+        self.drop_machine(true);
+        let cfg = self.store.machine();
+        match (self.opener)(&cfg) {
+            Ok(mut m) => {
+                let tx = self.progress_tx.clone();
+                let ctx = self.progress_ctx.clone();
+                m.set_progress(Some(Box::new(move |p: MarkProgress| {
+                    let (pass, passes) = *ctx.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = tx.send(DeviceEvent::Progress { sent_s: p.sent_s, total_s: p.total_s, pass, passes });
+                })));
+                self.machine = Some(m);
+                self.set(|s| {
+                    s.connected = true;
+                    s.activity = Activity::Idle;
+                    s.message = None;
+                    s.profile = cfg.profile.clone();
+                });
+            }
+            Err(e) => {
+                self.set(|s| {
+                    s.connected = false;
+                    s.message = Some(e.clone());
+                    s.profile = cfg.profile.clone();
+                });
+                self.emit(DeviceEvent::Error(e));
+            }
+        }
+    }
+
+    /// Frame (red only) or dry run (red trace of the job's runs): loops until stopped.
+    fn trace(&mut self, loops: Vec<Vec<Pt>>, activity: Activity, needs_watchdog: bool) {
+        if let Err(m) = self.ready(needs_watchdog) {
+            return self.refuse(m);
+        }
+        let loops: Vec<Vec<Pt>> = loops.into_iter().filter(|l| !l.is_empty()).collect();
+        if loops.is_empty() {
+            return self.refuse("Nothing to trace");
+        }
+        let mut m = self.machine.take().expect("ready checked");
+        self.clear_stop();
+        self.set_activity(activity);
+        let r = m.red_trace(&loops, RED_SPEED_MM_S, &self.stop);
+        self.finish(m, r.map(|_| true));
+    }
+
+    fn orient(&mut self) {
+        if let Err(m) = self.ready(false) {
+            return self.refuse(m);
+        }
+        const C: f64 = 0x8000 as f64;
+        const R: f64 = 0x2000 as f64;
+        let p = |x: f64, y: f64| (x as u16, y as u16);
+        let loops = vec![
+            vec![p(C - R, C - R), p(C + R, C - R), p(C + R, C + R), p(C - R, C + R)],
+            vec![p(C, C), p(C + R * 0.8, C)],
+            vec![p(C, C), p(C, C + R * 0.4)],
+        ];
+        let mut m = self.machine.take().expect("ready checked");
+        self.clear_stop();
+        self.set_activity(Activity::Framing);
+        let finished = Arc::new(AtomicBool::new(false));
+        let (fin, stop) = (finished.clone(), self.stop.clone());
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            while t.elapsed() < ORIENT_MAX && !fin.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !fin.load(Ordering::SeqCst) {
+                stop.store(true, Ordering::SeqCst);
+            }
+        });
+        let r = m.red_trace_counts(&loops, 200, &self.stop);
+        finished.store(true, Ordering::SeqCst);
+        self.finish(m, r.map(|_| true));
+    }
+
+    /// Common end of a red-trace activity.
+    fn finish(&mut self, mut m: Machine, r: Result<bool, String>) {
+        match r {
+            Err(e) => {
+                drop(m);
+                self.usb_fail(e);
+            }
+            Ok(stopped) => {
+                let warnings = m.take_warnings();
+                self.machine = Some(m);
+                self.set_activity(Activity::Idle);
+                if !self.superseded() {
+                    self.emit(DeviceEvent::Done { stopped, warnings });
+                }
+            }
+        }
+    }
+
+    fn fire(&mut self, job: CompiledJob) {
+        if let Err(m) = self.ready(true) {
+            return self.refuse(m);
+        }
+        if job.passes.is_empty() {
+            return self.refuse("Nothing to fire");
+        }
+        let params: Vec<MarkParams> = job
+            .passes
+            .iter()
+            .map(|p| MarkParams { power_pct: p.settings.power_pct, speed_mm_s: p.settings.speed_mm_s, freq_khz: p.settings.freq_khz })
+            .collect();
+        let mut m = self.machine.take().expect("ready checked");
+        // Refuse the whole job before anything fires.
+        for (i, pass) in job.passes.iter().enumerate() {
+            if let Err(e) = m.check_runs(&pass.runs, &params[i]) {
+                self.machine = Some(m);
+                return self.refuse(&format!("Pass {}: {e}", i + 1));
+            }
+        }
+        let total: usize = job.passes.iter().map(|p| p.repeat as usize).sum();
+        if total == 0 {
+            self.machine = Some(m);
+            return self.refuse("Nothing to fire");
+        }
+        self.clear_stop();
+        let (mut idx, mut stopped, mut err) = (0usize, false, None);
+        'all: for (pass, par) in job.passes.iter().zip(&params) {
+            for _ in 0..pass.repeat {
+                if self.stop.load(Ordering::SeqCst) {
+                    stopped = true;
+                    break 'all;
+                }
+                idx += 1;
+                *self.progress_ctx.lock().unwrap_or_else(|e| e.into_inner()) = (idx, total);
+                self.set_activity(Activity::Firing { pass: idx, passes: total });
+                match m.mark_runs(&pass.runs, par, &self.stop) {
+                    Ok(r) if r.stopped => {
+                        stopped = true;
+                        break 'all;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        err = Some(e);
+                        break 'all;
+                    }
+                }
+            }
+        }
+        if let Some(e) = err {
+            drop(m);
+            return self.usb_fail(e);
+        }
+        if stopped {
+            m.shutdown();
+        }
+        self.finish(m, Ok(stopped));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbk2jp::usb::{BoardError, Result as UsbResult, Xfer};
+    use dbk2jp::{Board, Transport};
+    use engrave_core::{MarkSettings, Pass};
+
+    type Log = Arc<Mutex<Vec<(u8, Vec<u8>)>>>;
+
+    /// Fake board: 0x0102 reports unlocked, other EP6 commands are echoed.
+    struct Fake {
+        log: Log,
+        failing: Arc<AtomicBool>,
+        last: Vec<u8>,
+    }
+
+    impl Transport for Fake {
+        fn path(&self) -> String {
+            "fake".into()
+        }
+        fn xfer(&mut self, ep: u8, payload: &[u8], read_len: usize, _t: u32) -> UsbResult<Xfer> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(BoardError::Transfer("fake board unplugged".into()));
+            }
+            if read_len > 0 {
+                let mut st = vec![0u8; 12];
+                st[..2].copy_from_slice(&self.last.get(..2).map(|s| [s[0], s[1]]).unwrap_or([0, 0]));
+                st[7] = 2;
+                let moved = st.len();
+                return Ok(Xfer { nt: 0, usbd: 0, data: st, moved });
+            }
+            self.log.lock().unwrap().push((ep, payload.to_vec()));
+            if ep == 0x06 {
+                self.last = payload.to_vec();
+            }
+            Ok(Xfer { nt: 0, usbd: 0, data: Vec::new(), moved: payload.len() })
+        }
+        fn abort_pipe(&mut self, _ep: u8) -> bool {
+            true
+        }
+        fn reset_pipe(&mut self, _ep: u8) -> bool {
+            true
+        }
+        fn close(&mut self) {}
+    }
+
+    struct Rig {
+        dev: Device,
+        events: Arc<Mutex<Vec<DeviceEvent>>>,
+        log: Log,
+        failing: Arc<AtomicBool>,
+    }
+
+    fn rig() -> Rig {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let failing = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (l, f, e) = (log.clone(), failing.clone(), events.clone());
+        let opener: Opener = Box::new(move |cfg| {
+            let t = Fake { log: l.clone(), failing: f.clone(), last: Vec::new() };
+            let mut m = Machine::open(Board::with_transport(Box::new(t)), cfg.clone())?;
+            m.set_pacing(0.0, 0.05);
+            Ok(m)
+        });
+        let dir = std::env::temp_dir().join(format!("opengalvo-dev-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dev = Device::spawn(Store::new(dir), move |ev| e.lock().unwrap().push(ev), opener);
+        Rig { dev, events, log, failing }
+    }
+
+    impl Rig {
+        fn wait(&self, what: &str, f: impl Fn(&[DeviceEvent]) -> bool) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                if f(&self.events.lock().unwrap()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {what}; events: {:?}", self.events.lock().unwrap());
+        }
+        fn ready(&self) {
+            self.dev.set_watchdog(true);
+            self.dev.send(Cmd::Connect).unwrap();
+            self.wait("connected", |e| e.iter().any(|x| matches!(x, DeviceEvent::Status(s) if s.connected && s.watchdog)));
+        }
+        fn errors(&self) -> Vec<String> {
+            self.events.lock().unwrap().iter().filter_map(|e| if let DeviceEvent::Error(m) = e { Some(m.clone()) } else { None }).collect()
+        }
+    }
+
+    /// One pass at ~10 s of marking (100 mm at 10 mm/s), starting at the field centre.
+    fn long_job() -> CompiledJob {
+        let run: Vec<Pt> = (0..=200).map(|i| (i as f64 * 0.5 - 50.0, 0.0)).collect();
+        job_of(vec![(run, 1)])
+    }
+
+    fn job_of(passes: Vec<(Vec<Pt>, u32)>) -> CompiledJob {
+        CompiledJob {
+            passes: passes
+                .into_iter()
+                .map(|(run, repeat)| Pass {
+                    settings: MarkSettings { power_pct: 10.0, speed_mm_s: 10.0, freq_khz: 30.0, ..Default::default() },
+                    runs: vec![run],
+                    repeat,
+                })
+                .collect(),
+            estimate_s: 10.0,
+            lit_mm: 100.0,
+            bbox: None,
+        }
+    }
+
+    fn square() -> Vec<Vec<Pt>> {
+        vec![vec![(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)]]
+    }
+
+    fn activity_seq(e: &[DeviceEvent]) -> Vec<Activity> {
+        let mut v: Vec<Activity> = Vec::new();
+        for x in e {
+            if let DeviceEvent::Status(s) = x {
+                if v.last() != Some(&s.activity) {
+                    v.push(s.activity.clone());
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn fire_without_connect_is_refused() {
+        let r = rig();
+        r.dev.set_watchdog(true);
+        r.dev.send(Cmd::Fire(long_job())).unwrap();
+        r.wait("error", |e| e.iter().any(|x| matches!(x, DeviceEvent::Error(m) if m.contains("Not connected"))));
+        assert!(r.log.lock().unwrap().is_empty());
+        r.dev.quit_and_join();
+    }
+
+    #[test]
+    fn fire_and_dry_run_without_watchdog_are_refused() {
+        let r = rig();
+        r.dev.send(Cmd::Connect).unwrap();
+        r.wait("connected", |e| e.iter().any(|x| matches!(x, DeviceEvent::Status(s) if s.connected)));
+        let n = r.log.lock().unwrap().len();
+        r.dev.send(Cmd::Fire(long_job())).unwrap();
+        r.dev.send(Cmd::DryRun(square())).unwrap();
+        r.wait("two errors", |e| e.iter().filter(|x| matches!(x, DeviceEvent::Error(m) if m.contains("watchdog"))).count() == 2);
+        assert_eq!(r.log.lock().unwrap().len(), n, "nothing may be written when refused");
+        r.dev.quit_and_join();
+    }
+
+    #[test]
+    fn frame_then_fire_stops_framing_first() {
+        let r = rig();
+        r.ready();
+        r.dev.send(Cmd::Frame(square())).unwrap();
+        r.wait("framing", |e| activity_seq(e).contains(&Activity::Framing));
+        r.dev.send(Cmd::Fire(job_of(vec![(vec![(0.0, 0.0), (0.5, 0.0)], 1)]))).unwrap();
+        r.wait("done", |e| e.iter().any(|x| matches!(x, DeviceEvent::Done { stopped: false, .. })));
+        let seq = activity_seq(&r.events.lock().unwrap());
+        let pos = |p: fn(&Activity) -> bool| seq.iter().position(p).unwrap();
+        let (f, fire) = (pos(|a| *a == Activity::Framing), pos(|a| matches!(a, Activity::Firing { .. })));
+        assert!(f < fire);
+        let idle_between = seq[f..fire].contains(&Activity::Idle);
+        assert!(idle_between, "framing must end (Idle) before firing: {seq:?}");
+        assert!(r.errors().is_empty(), "{:?}", r.errors());
+        r.dev.quit_and_join();
+    }
+
+    #[test]
+    fn repeats_are_separate_armed_jobs_and_counted() {
+        let r = rig();
+        r.ready();
+        r.dev.send(Cmd::Fire(job_of(vec![(vec![(0.0, 0.0), (0.5, 0.0)], 2), (vec![(0.0, 0.0), (0.0, 0.5)], 1)]))).unwrap();
+        r.wait("done", |e| e.iter().any(|x| matches!(x, DeviceEvent::Done { .. })));
+        let seq = activity_seq(&r.events.lock().unwrap());
+        for k in 1..=3 {
+            assert!(seq.contains(&Activity::Firing { pass: k, passes: 3 }), "{seq:?}");
+        }
+        r.dev.quit_and_join();
+    }
+
+    #[test]
+    fn bad_pass_refuses_whole_job_before_anything_fires() {
+        let r = rig();
+        r.ready();
+        let n = r.log.lock().unwrap().len();
+        // second pass leaves the 208 mm field
+        r.dev.send(Cmd::Fire(job_of(vec![(vec![(0.0, 0.0), (0.5, 0.0)], 1), (vec![(0.0, 0.0), (500.0, 0.0)], 1)]))).unwrap();
+        r.wait("error", |e| e.iter().any(|x| matches!(x, DeviceEvent::Error(_))));
+        assert_eq!(r.log.lock().unwrap().len(), n);
+        assert!(r.dev.status().connected, "a refused job is not a USB failure");
+        r.dev.quit_and_join();
+    }
+
+    #[test]
+    fn stop_during_fire_reports_stopped() {
+        let r = rig();
+        r.ready();
+        r.dev.send(Cmd::Fire(long_job())).unwrap();
+        r.wait("firing", |e| activity_seq(e).iter().any(|a| matches!(a, Activity::Firing { .. })));
+        std::thread::sleep(Duration::from_millis(200));
+        r.dev.stop_flag().store(true, Ordering::SeqCst);
+        r.wait("stopped done", |e| e.iter().any(|x| matches!(x, DeviceEvent::Done { stopped: true, .. })));
+        r.wait("idle", |_| r.dev.status().activity == Activity::Idle);
+        r.dev.quit_and_join();
+    }
+
+    #[test]
+    fn transport_failure_disconnects_with_error() {
+        let r = rig();
+        r.ready();
+        r.failing.store(true, Ordering::SeqCst);
+        r.dev.send(Cmd::Frame(square())).unwrap();
+        r.wait("error", |e| e.iter().any(|x| matches!(x, DeviceEvent::Error(_))));
+        r.wait("disconnected", |_| !r.dev.status().connected);
+        assert_eq!(r.dev.status().activity, Activity::Idle);
+        r.dev.quit_and_join();
+    }
+
+    #[test]
+    fn quit_while_firing_shuts_down_and_exits() {
+        let r = rig();
+        r.ready();
+        r.dev.send(Cmd::Fire(long_job())).unwrap();
+        r.wait("firing", |e| activity_seq(e).iter().any(|a| matches!(a, Activity::Firing { .. })));
+        std::thread::sleep(Duration::from_millis(200));
+        r.dev.quit_and_join();
+        let log = r.log.lock().unwrap();
+        let ep2: Vec<&Vec<u8>> = log.iter().filter(|(ep, b)| *ep == 0x02 && b.len() > 12).map(|(_, b)| b).collect();
+        // the open-time disarm is the reference arm(0x00) batch at the centre park
+        let arm0 = ep2.iter().find(|b| b[..12] == dbk2jp::cmd(0x0211, 0x1100, 0x0100, 0, 0, 0)[..]).expect("open-time disarm").to_vec();
+        let last_arm = ep2.iter().rposition(|b| **b == arm0).unwrap();
+        let last_mark = ep2.iter().rposition(|b| b[..12] == dbk2jp::cmd(0x0211, 0x3300, 0x0100, 8000, 0, 0)[..]);
+        assert!(last_mark.map_or(true, |m| last_arm > m), "shutdown must disarm after the last marking header");
+        assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, DeviceEvent::Done { stopped: true, .. })));
+    }
+}
