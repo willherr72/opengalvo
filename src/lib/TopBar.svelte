@@ -3,6 +3,8 @@
   import * as dev from './device'
   import { fmtTime } from './device'
   import FireDialog from './FireDialog.svelte'
+  import MachineDialog from './MachineDialog.svelte'
+  import GridDialog from './GridDialog.svelte'
   import type { Item } from './types'
   import { toast } from './toastStore.svelte'
 
@@ -13,6 +15,8 @@
   let progress = $state<dev.Progress | null>(null)
   let pending = $state<dev.PendingFire<Item> | null>(null)
   let working = $state(false)
+  let machineOpen = $state(false)
+  let gridOpen = $state(false)
 
   const st = $derived(app.status)
   const connected = $derived(st?.connected ?? false)
@@ -200,6 +204,9 @@
   <button onclick={dryRun} disabled={!canMark || working} title={markWhy || 'Trace the actual job path with the red pointer'}>Dry run</button>
   <button class="fire" onclick={askFire} disabled={!canMark || working} title={markWhy || 'Fire the laser (asks for confirmation)'}>Fire</button>
   <button class="stop" onclick={stopAll} disabled={!active && !framing} title="Stop (Esc)">Stop</button>
+  <span class="sep"></span>
+  <button onclick={() => (gridOpen = true)}>Test grid…</button>
+  <button onclick={() => (machineOpen = true)}>Machine…</button>
 
   {#if progress && kind === 'Firing'}
     <div class="prog" title="Pass {progress.pass} of {progress.passes}">
@@ -210,6 +217,9 @@
     <span class="ptxt">{kind === 'Firing' ? 'Firing…' : kind === 'DryRun' ? 'Dry run…' : kind === 'Framing' ? 'Framing…' : kind}</span>
   {/if}
 </header>
+
+{#if machineOpen}<MachineDialog onclose={() => (machineOpen = false)} />{/if}
+{#if gridOpen}<GridDialog onclose={() => (gridOpen = false)} />{/if}
 
 {#if pending}
   <FireDialog summary={pending.summary} {profile} canFire={canMark} onfire={confirmFire} oncancel={() => (pending = null)} />
