@@ -3,6 +3,7 @@
   import * as dev from './device'
   import { fmtTime } from './device'
   import FireDialog from './FireDialog.svelte'
+  import type { Item } from './types'
   import { toast } from './toastStore.svelte'
 
   let { version }: { version: string } = $props()
@@ -10,7 +11,7 @@
   let framing = $state(false)
   let outline = $state(false)
   let progress = $state<dev.Progress | null>(null)
-  let summary = $state<dev.JobSummary | null>(null)
+  let pending = $state<dev.PendingFire<Item> | null>(null)
   let working = $state(false)
 
   const st = $derived(app.status)
@@ -51,6 +52,9 @@
         },
         error: (m) => {
           progress = null
+          framing = false
+          frameSeq++
+          clearTimeout(timer)
           toast('error', m)
         },
       })
@@ -62,13 +66,10 @@
   })
 
   // ---- keep local frame/progress state in step with the device ----
-  let prevKind = 'Idle'
   $effect(() => {
     const k = kind
     if (k === 'Idle') progress = null
     if (framing && (k === 'DryRun' || k === 'Firing' || k === 'Grid' || (!connected && k === 'Idle'))) framing = false
-    if (framing && prevKind === 'Framing' && k === 'Idle') framing = false
-    prevKind = k
   })
 
   // ---- framing ----
@@ -106,9 +107,10 @@
 
   // Re-send loops 300 ms after any geometry change or mode switch while framing.
   $effect(() => {
+    if (!framing) return
     const key = JSON.stringify([visibleItems(), outline])
     clearTimeout(timer)
-    if (!framing || key === lastKey) return
+    if (key === lastKey) return
     timer = setTimeout(() => void sendFrame(), 300)
     return () => clearTimeout(timer)
   })
@@ -136,15 +138,18 @@
 
   async function askFire() {
     if (framing) await toggleFrame()
-    const s = await run(() => dev.jobSummary(visibleItems()))
+    const items = visibleItems()
+    const s = await run(() => dev.jobSummary(items))
     if (!s) return
     if (s.error) return void toast('error', s.error)
-    summary = s
+    pending = dev.pendingFire(s, items)
   }
 
   async function confirmFire() {
-    summary = null
-    await run(() => dev.fire(visibleItems()))
+    const p = pending
+    pending = null
+    if (!p || !canMark) return
+    await run(() => dev.fire(dev.confirmedItems(p)))
   }
 
   export async function stopAll() {
@@ -160,11 +165,9 @@
 
   function onKey(e: KeyboardEvent) {
     if (e.key !== 'Escape' || e.defaultPrevented) return
-    if (dev.closeTopModal()) {
-      e.preventDefault()
-      return
-    }
+    // Stop first when anything runs; the same press also closes open modals.
     if (active || framing) void stopAll()
+    if (dev.closeAllModals()) e.preventDefault()
   }
 </script>
 
@@ -198,7 +201,7 @@
   <button class="fire" onclick={askFire} disabled={!canMark || working} title={markWhy || 'Fire the laser (asks for confirmation)'}>Fire</button>
   <button class="stop" onclick={stopAll} disabled={!active && !framing} title="Stop (Esc)">Stop</button>
 
-  {#if progress && kind !== 'Framing'}
+  {#if progress && kind === 'Firing'}
     <div class="prog" title="Pass {progress.pass} of {progress.passes}">
       <div class="bar"><div class="fill" style:width="{frac * 100}%"></div></div>
       <span class="ptxt">Pass {progress.pass}/{progress.passes} · {fmtTime(progress.sent_s)}/{fmtTime(progress.total_s)}</span>
@@ -208,12 +211,13 @@
   {/if}
 </header>
 
-{#if summary}
-  <FireDialog {summary} {profile} onfire={confirmFire} oncancel={() => (summary = null)} />
+{#if pending}
+  <FireDialog summary={pending.summary} {profile} canFire={canMark} onfire={confirmFire} oncancel={() => (pending = null)} />
 {/if}
 
 <style>
   .top {
+    position: relative; z-index: 40;
     display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px;
     background: var(--panel); border-bottom: 1px solid var(--border);
   }

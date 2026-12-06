@@ -77,6 +77,30 @@ export function pushModal(close: () => void): () => void {
     if (k >= 0) modalClosers.splice(k, 1)
   }
 }
+export function modalOpen(): boolean {
+  return modalClosers.length > 0
+}
+
+/** Everything a fire confirmation showed: the exact items to fire if confirmed. */
+export interface PendingFire<T> {
+  summary: JobSummary
+  items: T[]
+}
+export function pendingFire<T>(summary: JobSummary, items: T[]): PendingFire<T> {
+  return { summary, items: structuredClone(items) }
+}
+/** The items to hand to `fire`: exactly those that were summarised. */
+export function confirmedItems<T>(p: PendingFire<T>): T[] {
+  return p.items
+}
+
+/** Close all open modals (topmost first); returns false when none was open. */
+export function closeAllModals(): boolean {
+  if (!modalClosers.length) return false
+  for (const c of [...modalClosers].reverse()) c()
+  return true
+}
+
 /** Close the topmost modal; returns false when none was open. */
 export function closeTopModal(): boolean {
   const c = modalClosers[modalClosers.length - 1]

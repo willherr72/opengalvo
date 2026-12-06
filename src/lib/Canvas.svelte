@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { modalOpen } from './device'
   import {
     bboxCentre,
     clampIntoField,
@@ -199,6 +200,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (modalOpen()) return
     const el = e.target as HTMLElement | null
     if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return
     const it = selectedItem()

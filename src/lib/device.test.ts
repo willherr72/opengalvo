@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { closeTopModal, fmtTime, freqRange, pushModal } from './device'
+import { closeTopModal, confirmedItems, modalOpen, pendingFire, fmtTime, freqRange, pushModal } from './device'
 
 describe('device helpers', () => {
   it('formats m:ss', () => {
@@ -10,6 +10,19 @@ describe('device helpers', () => {
   it('profile ranges', () => {
     expect(freqRange('tbk-dpss')).toEqual([30, 30])
     expect(freqRange('fiber')).toEqual([20, 80])
+  })
+  it('fires exactly the confirmed items', () => {
+    const items = [{ id: 'a', power: 10 }]
+    const p = pendingFire({ passes: [], estimate_s: 1, error: null }, items)
+    items[0].power = 99
+    items.push({ id: 'b', power: 1 })
+    expect(confirmedItems(p)).toEqual([{ id: 'a', power: 10 }])
+  })
+  it('modalOpen tracks stack', () => {
+    const a = pushModal(() => {})
+    expect(modalOpen()).toBe(true)
+    a()
+    expect(modalOpen()).toBe(false)
   })
   it('modal stack closes top first', () => {
     const log: string[] = []

@@ -46,6 +46,11 @@
     presetSel = ''
   })
 
+  // A profile with a single fixed frequency overrides whatever the item carries.
+  $effect(() => {
+    if (s && freqFixed && s.freq_khz !== range[0]) s.freq_khz = range[0]
+  })
+
   // ---- presets ----
   let presetSel = $state('')
   let nameAsk = $state<string | null>(null)

@@ -1,8 +1,9 @@
 <script lang="ts">
   import { fmtTime, pushModal, type JobSummary } from './device'
 
-  let { summary, profile, onfire, oncancel }: {
+  let { summary, profile, canFire, onfire, oncancel }: {
     summary: JobSummary
+    canFire: boolean
     profile: string
     onfire: () => void
     oncancel: () => void
@@ -10,11 +11,35 @@
 
   const fanWarn = $derived(profile === 'tbk-dpss' && summary.estimate_s > 60)
 
+  let dlg: HTMLDivElement | undefined = $state()
+  let cancelBtn: HTMLButtonElement | undefined = $state()
+  const ok = $derived(canFire && summary.passes.length > 0)
+
   $effect(() => pushModal(oncancel))
+  $effect(() => cancelBtn?.focus())
+
+  function trap(e: KeyboardEvent) {
+    if (e.key !== 'Tab' || !dlg) return
+    const f = [...dlg.querySelectorAll<HTMLElement>('button:not(:disabled)')]
+    if (!f.length) return
+    const first = f[0]
+    const last = f[f.length - 1]
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault()
+      last.focus()
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault()
+      first.focus()
+    } else if (!dlg.contains(document.activeElement)) {
+      e.preventDefault()
+      first.focus()
+    }
+  }
 </script>
 
 <div class="modal-bg" role="presentation">
-  <div class="modal" role="dialog" aria-modal="true" aria-label="Confirm fire">
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div class="modal" role="dialog" tabindex="-1" aria-modal="true" aria-label="Confirm fire" bind:this={dlg} onkeydown={trap}>
     <h3>Fire the laser?</h3>
     <table>
       <thead><tr><th>Pass</th><th>Power</th><th>Speed</th><th>Freq</th><th>Repeat</th><th>Runs</th></tr></thead>
@@ -33,8 +58,8 @@
     {/if}
     <p class="hint">Make sure the workpiece is in place and eye protection is on. Press Esc or Stop at any time to abort.</p>
     <div class="row">
-      <button onclick={oncancel}>Cancel</button>
-      <button class="fire" onclick={onfire}>Fire</button>
+      <button bind:this={cancelBtn} onclick={oncancel}>Cancel</button>
+      <button class="fire" onclick={onfire} disabled={!ok}>Fire</button>
     </div>
   </div>
 </div>
