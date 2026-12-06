@@ -1,13 +1,35 @@
 :root {
-  --bg: #0f1114;
-  --panel: #171a1f;
-  --border: #272c34;
-  --text: #d8dde6;
-  --muted: #7d8695;
-  --accent: #3ddc84;
+  --bg: #0e1013;
+  --panel: #15181d;
+  --field: #11141a;
+  --border: #252a32;
+  --border-strong: #3a414d;
+  --text: #d6dbe4;
+  --muted: #7b8493;
+  --hover: #1d2128;
+  --grid: #1b2028;
+  --axis: #2f3744;
+  --outline: #aeb7c6;
+  --hatch: #ff7a45;
+  /* laser / fire accent */
+  --accent: #ff5a36;
+  /* selection accent */
+  --select: #4ea1ff;
+  --select-bg: rgba(78, 161, 255, 0.12);
+  --danger: #ff5a5a;
   color-scheme: dark;
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 * { box-sizing: border-box; }
 html, body, #app { height: 100%; margin: 0; }
-body { background: var(--bg); color: var(--text); font-size: 14px; overflow: hidden; }
+body { background: var(--bg); color: var(--text); font-size: 13px; overflow: hidden; }
+button, input, select {
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px;
+}
+button { cursor: pointer; }
+button:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
+button:disabled { opacity: 0.45; cursor: default; }
+input:focus, select:focus, button:focus-visible { outline: 1px solid var(--select); outline-offset: 0; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 5px; }
