@@ -36,6 +36,7 @@ fn empty_or_bad_spec_errs() {
 #[test]
 fn grid_compiles_to_16_passes() {
     let (items, _) = test_grid(&GridSpec::default()).unwrap();
-    let j = compile(&items, &Limits { field_mm: 208.0, arm_overhead_s: 2.2 }).unwrap();
+    let j = compile(&items, &Limits { field_mm: 208.0, arm_overhead_s: 2.2, offset_mm: (0.0, 0.0) }).unwrap();
     assert_eq!(j.passes.len(), 16);
+    assert!(j.passes.iter().all(|p| p.repeat == 1));
 }

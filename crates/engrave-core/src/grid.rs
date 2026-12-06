@@ -1,8 +1,10 @@
 //! Power x speed test-grid generator (layout matches prototype `cmd_grid`).
 use crate::geom::{Pt, Shape, Transform};
 use crate::job::{Item, MarkSettings};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GridSpec {
     pub powers: Vec<f64>,
     pub speeds: Vec<f64>,
@@ -25,7 +27,7 @@ impl Default for GridSpec {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GridCell {
     pub power_pct: f64,
     pub speed_mm_s: f64,

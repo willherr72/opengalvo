@@ -8,6 +8,7 @@ const MAX_ORDERED: usize = 20_000;
 const MAX_PASSES: u32 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MarkSettings {
     pub power_pct: f64,
     pub speed_mm_s: f64,
@@ -34,7 +35,8 @@ impl Default for MarkSettings {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Item {
     pub id: String,
     pub name: String,
@@ -43,13 +45,16 @@ pub struct Item {
     pub settings: MarkSettings,
 }
 
-#[derive(Clone, Debug)]
+/// One group of items sharing the same settings, marked `repeat` times
+/// (`settings.passes`). The runs are stored once.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pass {
     pub settings: MarkSettings,
     pub runs: Vec<Vec<Pt>>,
+    pub repeat: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompiledJob {
     pub passes: Vec<Pass>,
     pub estimate_s: f64,
@@ -57,10 +62,16 @@ pub struct CompiledJob {
     pub bbox: Option<BBox>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Limits {
     pub field_mm: f64,
+    /// Arm + disarm time per marking pass: take it from the driver profile,
+    /// `dbk2jp::profile::LaserProfile::arm_overhead_s()` (0 for profiles that need no arming).
     pub arm_overhead_s: f64,
+    /// Field centre in job coordinates (the driver's `MachineConfig::offset_mm`):
+    /// geometry must lie within `field_mm / 2` of it on each axis.
+    #[serde(default)]
+    pub offset_mm: (f64, f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,10 +162,14 @@ pub fn compile(items: &[Item], lim: &Limits) -> Result<CompiledJob, String> {
     if items.is_empty() {
         return Err("nothing to mark: the job has no items".into());
     }
-    if !(lim.field_mm.is_finite() && lim.field_mm > 0.0) || !(lim.arm_overhead_s.is_finite() && lim.arm_overhead_s >= 0.0) {
-        return Err("invalid machine limits (field size or arm overhead)".into());
+    if !(lim.field_mm.is_finite() && lim.field_mm > 0.0)
+        || !(lim.arm_overhead_s.is_finite() && lim.arm_overhead_s >= 0.0)
+        || !(lim.offset_mm.0.is_finite() && lim.offset_mm.1.is_finite())
+    {
+        return Err("invalid machine limits (field size, arm overhead or offset)".into());
     }
     let half = lim.field_mm / 2.0;
+    let (ox, oy) = lim.offset_mm;
     let mut groups: Vec<(MarkSettings, Vec<Vec<Pt>>, Pt)> = Vec::new();
     let mut total_runs = 0usize;
     let mut total_pts = 0.0f64;
@@ -168,10 +183,10 @@ pub fn compile(items: &[Item], lim: &Limits) -> Result<CompiledJob, String> {
             return Err(format!("{}: geometry has a non-finite number", it.name));
         }
         let Some(bb) = shape.bbox() else { continue };
-        if bb.x0 < -half || bb.x1 > half || bb.y0 < -half || bb.y1 > half {
+        if bb.x0 < ox - half || bb.x1 > ox + half || bb.y0 < oy - half || bb.y1 > oy + half {
             return Err(format!(
-                "{}: lies outside the {} mm marking field (spans x {:.2}..{:.2}, y {:.2}..{:.2} mm)",
-                it.name, lim.field_mm, bb.x0, bb.x1, bb.y0, bb.y1
+                "{}: lies outside the {} mm marking field centred on ({}, {}) (spans x {:.2}..{:.2}, y {:.2}..{:.2} mm)",
+                it.name, lim.field_mm, ox, oy, bb.x0, bb.x1, bb.y0, bb.y1
             ));
         }
         let s = &it.settings;
@@ -243,28 +258,22 @@ pub fn compile(items: &[Item], lim: &Limits) -> Result<CompiledJob, String> {
     let mut lit_mm = 0.0;
     for (s, runs, _) in groups {
         let len: f64 = runs.iter().map(|r| run_len(r)).sum();
-        let mut jumps = 0usize;
-        let mut travel = 0.0;
-        let mut cur: Pt = (0.0, 0.0);
-        for r in &runs {
-            let d = (r[0].0 - cur.0).hypot(r[0].1 - cur.1);
-            if d > 1e-9 {
-                jumps += 1;
-                travel += d;
-            }
-            cur = *r.last().unwrap();
-        }
+        // Per pass, matching what the driver streams (dbk2jp `Machine::mark_runs`):
+        //   lit length / speed
+        // + one jump per run: 600 us jump vector (fixed duration, not a travel
+        //   speed) + 300 us jump delay
+        // + one 100 us dwell at each run end
+        // + arm overhead (arm + disarm, from the laser profile)
+        // + 0.3 s drain before laser_off.
         let per_pass = len / s.speed_mm_s
-            + jumps as f64 * 300e-6
-            + travel / 600.0
+            + runs.len() as f64 * (600e-6 + 300e-6)
             + runs.len() as f64 * 100e-6
             + lim.arm_overhead_s
             + 0.3;
-        for _ in 0..s.passes {
-            estimate_s += per_pass;
-            lit_mm += len;
-            passes.push(Pass { settings: s.clone(), runs: runs.clone() });
-        }
+        estimate_s += per_pass * s.passes as f64;
+        lit_mm += len * s.passes as f64;
+        let repeat = s.passes;
+        passes.push(Pass { settings: s, runs, repeat });
     }
     Ok(CompiledJob { passes, estimate_s, lit_mm, bbox })
 }

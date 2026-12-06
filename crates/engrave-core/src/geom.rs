@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 pub type Pt = (f64, f64);
 
 /// Closed rings repeat their first point last.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Shape {
     pub closed: Vec<Vec<Pt>>,
     pub open: Vec<Vec<Pt>>,
@@ -24,7 +24,7 @@ impl Default for Transform {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BBox {
     pub x0: f64,
     pub y0: f64,
