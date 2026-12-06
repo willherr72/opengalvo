@@ -64,14 +64,14 @@ fn stop_frame(st: tauri::State<AppState>) -> Result<(), String> {
     st.device.send(Cmd::StopFrame)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn dry_run(st: tauri::State<AppState>, items: Vec<Item>) -> Result<(), String> {
     let job = compile(&items, &limits::job_limits(&st.store.machine()))?;
     let runs: Vec<Vec<Pt>> = job.passes.into_iter().flat_map(|p| p.runs).collect();
     st.device.send(Cmd::DryRun(runs))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn fire(st: tauri::State<AppState>, items: Vec<Item>) -> Result<(), String> {
     let job = compile(&items, &limits::job_limits(&st.store.machine()))?;
     st.device.send(Cmd::Fire(job))
@@ -85,26 +85,35 @@ fn orient_trace(st: tauri::State<AppState>) -> Result<(), String> {
 /// Sets the shared flag directly so a blocked mark or trace sees it at once.
 #[tauri::command]
 fn stop(st: tauri::State<AppState>) -> Result<(), String> {
-    st.device.stop_flag().store(true, Ordering::SeqCst);
+    st.device.request_stop();
     st.device.send(Cmd::Stop)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_machine(st: tauri::State<AppState>) -> MachineConfig {
     st.store.machine()
 }
 
-#[tauri::command]
+/// Saves the config; a connected device is reconnected so it marks with the new one.
+#[tauri::command(async)]
 fn save_machine(st: tauri::State<AppState>, config: MachineConfig) -> Result<(), String> {
-    st.store.save_machine(&config)
+    let s = st.device.status();
+    if matches!(s.activity, device::Activity::Firing { .. } | device::Activity::DryRun) {
+        return Err("Stop the running job before changing the machine settings".into());
+    }
+    st.store.save_machine(&config)?;
+    if s.connected {
+        st.device.send(Cmd::Connect)?;
+    }
+    Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_presets(st: tauri::State<AppState>) -> Vec<Preset> {
     st.store.presets()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_presets(st: tauri::State<AppState>, presets: Vec<Preset>) -> Result<(), String> {
     st.store.save_presets(&presets)
 }
@@ -183,11 +192,15 @@ pub fn run() {
                         if st.closing.swap(true, Ordering::SeqCst) {
                             return;
                         }
-                        st.device.quit_and_join();
+                        let clean = st.device.quit_and_join(Duration::from_secs(10));
                         st.wd_stop.store(true, Ordering::SeqCst);
                         let w = st.wd.lock().unwrap_or_else(|p| p.into_inner()).take();
                         if let Some(w) = w {
-                            w.bye();
+                            // No `bye` after a wedged worker or a failed disarm: the
+                            // watchdog then sees EOF when we exit and disarms the laser.
+                            if clean {
+                                w.bye();
+                            }
                         }
                     }
                     app.exit(0);
