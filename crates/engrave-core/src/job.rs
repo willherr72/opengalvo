@@ -3,6 +3,9 @@ use crate::geom::{split_long, BBox, Pt, Shape, Transform};
 use serde::{Deserialize, Serialize};
 
 const MAX_RUNS: usize = 2_000_000;
+const MAX_POINTS: f64 = 20_000_000.0;
+const MAX_ORDERED: usize = 20_000;
+const MAX_PASSES: u32 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarkSettings {
@@ -76,6 +79,12 @@ fn check_settings(it: &Item) -> Result<(), String> {
     if ![s.power_pct, s.speed_mm_s, s.freq_khz, s.pitch_mm, s.angle_deg].iter().all(|v| v.is_finite()) {
         return Err(format!("{n}: settings contain a non-finite number"));
     }
+    if !(t.scale > 0.0) {
+        return Err(format!("{n}: scale must be greater than 0"));
+    }
+    if s.passes > MAX_PASSES {
+        return Err(format!("{n}: passes must be at most {MAX_PASSES}"));
+    }
     if !(s.pitch_mm > 0.0) {
         return Err(format!("{n}: pitch must be greater than 0"));
     }
@@ -106,13 +115,56 @@ fn run_len(r: &[Pt]) -> f64 {
     r.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum()
 }
 
+/// Upper-bound count of hatch runs (even-odd pairs per scan line), without building them.
+/// Returns None if the scan-line count alone exceeds `cap`.
+fn count_hatch_runs(rings: &[Vec<Pt>], pitch: f64, angle_deg: f64, cap: usize) -> Option<usize> {
+    let (s, c) = angle_deg.to_radians().sin_cos();
+    let mut edges: Vec<(f64, f64)> = Vec::new();
+    for r in rings {
+        let rp: Vec<f64> = r.iter().map(|p| -p.0 * s + p.1 * c).collect();
+        for w in rp.windows(2) {
+            edges.push((w[0].min(w[1]), w[0].max(w[1])));
+        }
+    }
+    let ymin = edges.iter().fold(f64::INFINITY, |a, e| a.min(e.0));
+    let ymax = edges.iter().fold(f64::NEG_INFINITY, |a, e| a.max(e.1));
+    if edges.is_empty() {
+        return Some(0);
+    }
+    let lines_f = ((ymax - ymin) / pitch).ceil();
+    if lines_f >= cap as f64 {
+        return None;
+    }
+    let lines = lines_f as usize + 1;
+    let mut diff = vec![0i64; lines + 2];
+    for (lo, hi) in edges {
+        let i0 = (((lo - ymin) / pitch - 0.5).ceil().max(0.0) as usize).min(lines);
+        let i1 = (((hi - ymin) / pitch - 0.5).ceil().max(0.0) as usize).min(lines);
+        if i1 > i0 {
+            diff[i0] += 1;
+            diff[i1] -= 1;
+        }
+    }
+    let mut cur = 0i64;
+    let mut runs = 0usize;
+    for d in diff.iter().take(lines) {
+        cur += d;
+        runs += (cur as usize) / 2;
+    }
+    Some(runs)
+}
+
 pub fn compile(items: &[Item], lim: &Limits) -> Result<CompiledJob, String> {
     if items.is_empty() {
         return Err("nothing to mark: the job has no items".into());
     }
+    if !(lim.field_mm.is_finite() && lim.field_mm > 0.0) || !(lim.arm_overhead_s.is_finite() && lim.arm_overhead_s >= 0.0) {
+        return Err("invalid machine limits (field size or arm overhead)".into());
+    }
     let half = lim.field_mm / 2.0;
     let mut groups: Vec<(MarkSettings, Vec<Vec<Pt>>, Pt)> = Vec::new();
     let mut total_runs = 0usize;
+    let mut total_pts = 0.0f64;
     let mut bbox: Option<BBox> = None;
 
     for it in items {
@@ -130,36 +182,44 @@ pub fn compile(items: &[Item], lim: &Limits) -> Result<CompiledJob, String> {
             ));
         }
         let s = &it.settings;
-        let mut runs: Vec<Vec<Pt>> = Vec::new();
+        let mut hatch_runs: Vec<Vec<Pt>> = Vec::new();
         if s.fill && !shape.closed.is_empty() {
-            let diag = (bb.x1 - bb.x0).hypot(bb.y1 - bb.y0);
-            if diag / s.pitch_mm > MAX_RUNS as f64 {
-                return Err(format!("{}: too many hatch lines (pitch {} mm is too fine)", it.name, s.pitch_mm));
+            let n = count_hatch_runs(&shape.closed, s.pitch_mm, s.angle_deg, MAX_RUNS)
+                .ok_or_else(|| format!("{}: too many hatch lines (pitch {} mm is too fine)", it.name, s.pitch_mm))?;
+            if total_runs + n > MAX_RUNS {
+                return Err(format!("{}: too many runs (limit {})", it.name, MAX_RUNS));
             }
-            for (a, b) in hatch(&shape.closed, s.pitch_mm, s.angle_deg) {
-                runs.push(vec![a, b]);
-                if total_runs + runs.len() > MAX_RUNS {
-                    return Err(format!("{}: too many runs (limit {})", it.name, MAX_RUNS));
-                }
-            }
+            hatch_runs = hatch(&shape.closed, s.pitch_mm, s.angle_deg).into_iter().map(|(a, b)| vec![a, b]).collect();
         }
+        let mut path_runs: Vec<Vec<Pt>> = Vec::new();
         if s.outline {
-            runs.extend(shape.closed.iter().filter(|r| r.len() >= 2).cloned());
+            path_runs.extend(shape.closed.iter().filter(|r| r.len() >= 2).cloned());
         }
-        if s.outline || !s.fill || shape.closed.is_empty() {
-            runs.extend(shape.open.iter().filter(|r| r.len() >= 2).cloned());
-        }
-        if runs.is_empty() {
+        path_runs.extend(shape.open.iter().filter(|r| r.len() >= 2).cloned());
+        let n_runs = hatch_runs.len() + path_runs.len();
+        if n_runs == 0 {
             continue;
         }
-        total_runs += runs.len();
+        total_runs += n_runs;
         if total_runs > MAX_RUNS {
             return Err(format!("too many runs (limit {MAX_RUNS})"));
         }
         bbox = union(bbox, Some(bb));
 
         let max_leg = s.speed_mm_s * 0.060;
-        let runs: Vec<Vec<Pt>> = runs.iter().map(|r| split_long(r, max_leg)).collect();
+        let est_pts: f64 = hatch_runs
+            .iter()
+            .chain(path_runs.iter())
+            .map(|r| r.len() as f64 + run_len(r) / max_leg)
+            .sum();
+        total_pts += est_pts;
+        if total_pts > MAX_POINTS {
+            return Err("too many points after splitting long legs (speed too low for this artwork)".into());
+        }
+        let split = |runs: Vec<Vec<Pt>>| -> Vec<Vec<Pt>> { runs.iter().map(|r| split_long(r, max_leg)).collect() };
+        let hatch_runs = split(hatch_runs);
+        let mut path_runs = split(path_runs);
+
         let gi = match groups.iter().position(|g| g.0 == *s) {
             Some(i) => i,
             None => {
@@ -167,12 +227,18 @@ pub fn compile(items: &[Item], lim: &Limits) -> Result<CompiledJob, String> {
                 groups.len() - 1
             }
         };
-        let start = groups[gi].2;
-        let ordered = order_runs(runs, start);
-        if let Some(last) = ordered.last().and_then(|r| r.last()) {
+        // Hatch output is already serpentine: keep its order. Only rings/open runs are reordered.
+        if let Some(last) = hatch_runs.last().and_then(|r| r.last()) {
             groups[gi].2 = *last;
         }
-        groups[gi].1.extend(ordered);
+        groups[gi].1.extend(hatch_runs);
+        if path_runs.len() <= MAX_ORDERED {
+            path_runs = order_runs(path_runs, groups[gi].2);
+        }
+        if let Some(last) = path_runs.last().and_then(|r| r.last()) {
+            groups[gi].2 = *last;
+        }
+        groups[gi].1.extend(path_runs);
     }
 
     if groups.is_empty() {

@@ -140,3 +140,45 @@ fn frame_bbox_is_one_rectangle() {
     assert_eq!(l[0][2], (6.0, 4.0));
     assert_eq!(frame_loops(&items, FrameMode::Outline).len(), 2);
 }
+
+#[test]
+fn open_lines_kept_with_filled_shape() {
+    let mut shape = sq(2.0);
+    shape.open.push(vec![(5.0, 0.0), (8.0, 0.0)]);
+    let j = compile(&[item("a", shape, Transform::default(), st(0.1))], &lim()).unwrap();
+    assert!(j.passes[0].runs.iter().any(|r| r.first() == Some(&(5.0, 0.0)) || r.last() == Some(&(5.0, 0.0))));
+    assert_eq!(j.passes[0].runs.len(), 21);
+}
+
+#[test]
+fn large_hatch_is_fast_and_cap_trips_early() {
+    let t = Instant::now();
+    let j = compile(&[item("a", sq(150.0), Transform::default(), st(0.001))], &lim()).unwrap();
+    assert!(j.passes[0].runs.len() > 100_000);
+    assert!(t.elapsed().as_secs_f64() < 5.0);
+    let t = Instant::now();
+    // many runs per line (comb of thin teeth) over the cap
+    let mut ring = vec![(-100.0, -100.0)];
+    for k in 0..2000 {
+        let x = -100.0 + k as f64 * 0.1;
+        ring.extend([(x, 100.0), (x + 0.05, 100.0), (x + 0.05, -99.0), (x + 0.1, -99.0)]);
+    }
+    ring.extend([(100.0, -100.0), (-100.0, -100.0)]);
+    let shape = Shape { closed: vec![ring], open: vec![] };
+    let e = compile(&[item("a", shape, Transform::default(), st(0.01))], &lim()).unwrap_err();
+    assert!(e.contains("too many"), "{e}");
+    assert!(t.elapsed().as_secs_f64() < 1.0);
+}
+
+#[test]
+fn limits_scale_passes_validated() {
+    let it = || item("a", sq(2.0), Transform::default(), st(0.1));
+    assert!(compile(&[it()], &Limits { field_mm: 0.0, arm_overhead_s: 0.0 }).is_err());
+    assert!(compile(&[it()], &Limits { field_mm: 208.0, arm_overhead_s: -1.0 }).is_err());
+    let mut i = it();
+    i.transform.scale = 0.0;
+    assert!(compile(&[i], &lim()).is_err());
+    let mut i = it();
+    i.settings.passes = 1001;
+    assert!(compile(&[i], &lim()).is_err());
+}
