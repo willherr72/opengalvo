@@ -1,0 +1,24 @@
+[package]
+name = "dbk2jp"
+version = "1.0.0"
+edition = "2021"
+description = "Drive a BSL/SeaCAD DBK2JP galvo laser controller over USB, with no vendor software. Vendored from CtrlBSL (https://github.com/gamerpaddy/CtrlBSL) by gamerpaddy."
+license = "WTFPL"
+repository = "https://github.com/gamerpaddy/CtrlBSL"
+
+[lib]
+name = "dbk2jp"
+crate-type = ["rlib"]
+
+[features]
+default = []
+# Linux/macOS transport. Windows needs nothing: it talks to CYUSB3 through
+# DeviceIoControl, declared inline.
+libusb = ["dep:rusb"]
+
+[target.'cfg(unix)'.dependencies]
+rusb = { version = "0.9", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
