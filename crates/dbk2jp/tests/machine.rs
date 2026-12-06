@@ -493,3 +493,82 @@ fn stop_during_arming_never_writes_the_mark_header() {
     assert!(new.contains(&a0), "disarmed");
     assert_eq!(new.last(), Some(&off), "ends silenced");
 }
+
+fn run_cmds(w: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let hdr = tbk_dpss().mark_header(0x66, 30.0, park0());
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let h = w.iter().position(|b| *b == hdr).expect("header written");
+    let o = h + w[h..].iter().position(|b| *b == off).expect("laser_off");
+    w[h + 1..o].iter().flat_map(|b| b.chunks(12).map(|c| c.to_vec()).collect::<Vec<_>>()).collect()
+}
+
+fn three_runs() -> Vec<Vec<(f64, f64)>> {
+    (0..3)
+        .map(|r| {
+            let y = r as f64 * 2.0;
+            vec![(0.0, y), (2.0, y), (2.0, y + 1.0), (0.0, y + 1.0)]
+        })
+        .collect()
+}
+
+#[test]
+fn mark_runs_jumps_only_between_runs() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    m.set_pacing(0.0, 0.004); // several chunks, some ending mid-run
+    let r = m.mark_runs(&three_runs(), &params(40.0), &AtomicBool::new(false)).unwrap();
+    assert!(!r.stopped);
+    let cmds = run_cmds(&ep2(&log));
+    let id = |c: &[u8]| ((c[0] as u16) << 8) | c[1] as u16;
+    let p4 = |c: &[u8]| ((c[10] as u16) << 8) | c[11] as u16;
+    let lit: Vec<usize> = (0..cmds.len()).filter(|&i| id(&cmds[i]) == 0x0243).collect();
+    assert_eq!(lit.len(), 9);
+    let between = cmds[lit[0]..=*lit.last().unwrap()].iter().filter(|c| id(c) == 0x0241).count();
+    assert_eq!(between, 2);
+    let delayed: Vec<usize> = lit.iter().copied().filter(|&i| p4(&cmds[i]) == 100).collect();
+    assert_eq!(delayed, vec![lit[2], lit[5], lit[8]]);
+    assert!(lit.iter().all(|&i| p4(&cmds[i]) == 0 || p4(&cmds[i]) == 100));
+}
+
+#[test]
+fn mark_runs_refuses_bad_runs_before_any_write() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    let n = log.lock().unwrap().len();
+    let stop = AtomicBool::new(false);
+    let ok = vec![(0.0, 0.0), (1.0, 0.0)];
+    assert!(m.mark_runs(&[ok.clone(), vec![(0.0, 0.0)]], &params(40.0), &stop).is_err());
+    assert!(m.mark_runs(&[ok.clone(), vec![(0.0, 0.0), (f64::NAN, 0.0)]], &params(40.0), &stop).is_err());
+    assert!(m.mark_runs(&[ok, vec![(0.0, 0.0), (150.0, 0.0)]], &params(40.0), &stop).is_err());
+    assert!(m.mark_runs(&[], &params(40.0), &stop).is_err());
+    assert_eq!(log.lock().unwrap().len(), n);
+}
+
+#[test]
+fn progress_reaches_total() {
+    let (b, _log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    m.set_pacing(0.0, 0.004);
+    let ev = Arc::new(Mutex::new(Vec::new()));
+    let e2 = ev.clone();
+    m.set_progress(Some(Box::new(move |p| e2.lock().unwrap().push(p))));
+    m.mark_runs(&three_runs(), &params(40.0), &AtomicBool::new(false)).unwrap();
+    let ev = ev.lock().unwrap();
+    assert!(ev.len() > 1);
+    assert!(ev.windows(2).all(|w| w[1].sent_s >= w[0].sent_s));
+    let last = ev.last().unwrap();
+    assert!((last.sent_s - last.total_s).abs() < 1e-6);
+    assert!((last.total_s - 15.0 / 500.0).abs() < 1e-9);
+}
+
+#[test]
+fn segments_and_path_still_match() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let r = m.mark_segments(&segs(), &params(40.0), &AtomicBool::new(false)).unwrap();
+    assert!(!r.stopped);
+    let cmds = run_cmds(&ep2(&log));
+    let id = |c: &Vec<u8>| ((c[0] as u16) << 8) | c[1] as u16;
+    assert_eq!(cmds.iter().filter(|c| id(c) == 0x0243).count(), 3);
+}

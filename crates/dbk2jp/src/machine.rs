@@ -23,11 +23,20 @@ use std::time::{Duration, Instant};
 /// Laser type code the prototype's `red_light` programs (fiber, 0x11).
 const FIBER_CODE: u16 = 0x1100;
 
-/// What `run_mark` streams: disjoint segments, or one connected polyline.
+/// What `run_mark` streams: lit polylines (counts), each marked end to end.
 #[derive(Clone, Copy)]
 enum Work<'a> {
-    Segments(&'a [((u16, u16), (u16, u16))]),
-    Path(&'a [(u16, u16)]),
+    Runs(&'a [Vec<(u16, u16)>]),
+}
+
+/// Longest vector the 16-bit duration field holds, in microseconds.
+pub const MAX_VECTOR_US: u32 = 65_535;
+
+/// Vector time queued so far and for the whole job, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarkProgress {
+    pub sent_s: f64,
+    pub total_s: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +67,7 @@ pub struct Machine {
     dirty: bool,
     /// Machine-level failures (shutdown steps) not yet reported to the caller.
     warnings: Vec<String>,
+    progress: Option<Box<dyn FnMut(MarkProgress) + Send>>,
 }
 
 /// Longest lit vector the 16-bit duration field can hold, in seconds.
@@ -74,7 +84,7 @@ impl Machine {
             return Err("board did not unlock: power-cycle the laser and retry".into());
         }
         let park = job.mm(0.0, 0.0, true)?;
-        let mut m = Machine { job, cfg, profile, park, time_scale: 1.0, chunk_s: 1.0, dirty: false, warnings: Vec::new() };
+        let mut m = Machine { job, cfg, profile, park, time_scale: 1.0, chunk_s: 1.0, dirty: false, warnings: Vec::new(), progress: None };
         m.job.laser_off();
         m.disarm()?;
         Ok(m)
@@ -213,6 +223,11 @@ impl Machine {
         result.and(off)
     }
 
+    /// Report vector time queued after each chunk (None to stop reporting).
+    pub fn set_progress(&mut self, cb: Option<Box<dyn FnMut(MarkProgress) + Send>>) {
+        self.progress = cb;
+    }
+
     /// Fire the laser along `segs_mm`. Arms the pump, marks, then disarms.
     /// Refuses (before any write) segments outside the field, a frequency
     /// outside the profile, a non-positive speed, or no segments at all.
@@ -225,21 +240,8 @@ impl Machine {
         if segs_mm.is_empty() {
             return Err("no segments to mark".into());
         }
-        self.check_params(p)?;
-        let mut segs = Vec::with_capacity(segs_mm.len());
-        for (i, (a, b)) in segs_mm.iter().enumerate() {
-            // NaN would slip past the field check and become (0, 0).
-            if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
-                return Err(format!("segment {i} has a non-finite coordinate"));
-            }
-            let ca = self.job.mm(a.0, a.1, false).map_err(|e| format!("segment {i} start: {e}"))?;
-            let cb = self.job.mm(b.0, b.1, false).map_err(|e| format!("segment {i} end: {e}"))?;
-            segs.push((ca, cb));
-        }
-        let lens: Vec<f64> = segs_mm.iter().map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).collect();
-        self.check_legs(&lens, p.speed_mm_s)?;
-        self.park = segs[0].0;
-        self.start_mark(p, Work::Segments(&segs), &lens, stop)
+        let runs: Vec<Vec<(f64, f64)>> = segs_mm.iter().map(|&(a, b)| vec![a, b]).collect();
+        self.mark_runs(&runs, p, stop)
     }
 
     /// Fire the laser along one connected polyline: every leg is lit, with no
@@ -247,21 +249,36 @@ impl Machine {
     /// Same refusals and the same sequence as `mark_segments`; needs at least
     /// two points.
     pub fn mark_path(&mut self, points_mm: &[(f64, f64)], p: &MarkParams, stop: &AtomicBool) -> Result<MarkReport, String> {
-        if points_mm.len() < 2 {
-            return Err("a path needs at least two points".into());
+        self.mark_runs(&[points_mm.to_vec()], p, stop)
+    }
+
+    /// Several lit polylines in ONE armed job: jump between runs, each run lit
+    /// end to end. Every run needs two or more finite points inside the field.
+    pub fn mark_runs(&mut self, runs_mm: &[Vec<(f64, f64)>], p: &MarkParams, stop: &AtomicBool) -> Result<MarkReport, String> {
+        if runs_mm.is_empty() {
+            return Err("no runs to mark".into());
         }
         self.check_params(p)?;
-        let mut pts = Vec::with_capacity(points_mm.len());
-        for (i, &(x, y)) in points_mm.iter().enumerate() {
-            if !(x.is_finite() && y.is_finite()) {
-                return Err(format!("point {i} has a non-finite coordinate"));
+        let mut runs: Vec<Vec<(u16, u16)>> = Vec::with_capacity(runs_mm.len());
+        let mut lens: Vec<f64> = Vec::new();
+        for (r, run) in runs_mm.iter().enumerate() {
+            if run.len() < 2 {
+                return Err(format!("run {r} needs at least two points"));
             }
-            pts.push(self.job.mm(x, y, false).map_err(|e| format!("point {i}: {e}"))?);
+            let mut pts = Vec::with_capacity(run.len());
+            for (i, &(x, y)) in run.iter().enumerate() {
+                // NaN would slip past the field check and become (0, 0).
+                if !(x.is_finite() && y.is_finite()) {
+                    return Err(format!("run {r} point {i} has a non-finite coordinate"));
+                }
+                pts.push(self.job.mm(x, y, false).map_err(|e| format!("run {r} point {i}: {e}"))?);
+            }
+            lens.extend(run.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)));
+            runs.push(pts);
         }
-        let lens: Vec<f64> = points_mm.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).collect();
         self.check_legs(&lens, p.speed_mm_s)?;
-        self.park = pts[0];
-        self.start_mark(p, Work::Path(&pts), &lens, stop)
+        self.park = runs[0][0];
+        self.start_mark(p, Work::Runs(&runs), &lens, stop)
     }
 
     /// Every leg is lit and its duration must fit the 16-bit field: refuse
@@ -325,8 +342,13 @@ impl Machine {
         // Pacing clock starts once the header is on the wire, like the Python `mark`.
         let t_stream = Instant::now();
         let (mut vectors, mut total_us, mut stopped) = (0usize, 0u64, false);
+        let Work::Runs(runs) = work;
+        // Flat leg table: (run, index in run). A leg is a run start when idx == 0.
+        let legs: Vec<(usize, usize)> = runs.iter().enumerate().flat_map(|(r, v)| (0..v.len() - 1).map(move |k| (r, k))).collect();
+        let total_s: f64 = lens_mm.iter().map(|l| l / p.speed_mm_s).sum();
+        let mut sent_s = 0.0f64;
         let mut i = 0;
-        let n = lens_mm.len();
+        let n = legs.len();
         while i < n {
             if stop.load(Ordering::SeqCst) {
                 stopped = true;
@@ -337,16 +359,40 @@ impl Machine {
                 acc += lens_mm[j] / p.speed_mm_s;
                 j += 1;
             }
-            let speed = Speed::MmPerSec(p.speed_mm_s);
-            let e = match work {
-                Work::Segments(segs) => self.job.segments(&segs[i..j], speed, opts)?,
-                // Chunks of one polyline: no jump at the join, and the run-end
-                // dwell only on the final chunk.
-                Work::Path(pts) => {
-                    let o = PathOpts { chained: i > 0, delay: if j == n { opts.delay } else { opts.corner_delay }, ..opts };
-                    self.job.path(&pts[i..=j], None, speed, o)?
+            // A chunk that would end inside a run may not also hold earlier runs
+            // (their run-end dwell and this chunk's corner join differ): cut it
+            // back to the last run boundary.
+            let ends_mid_run = |j: usize| j < n && legs[j].1 != 0;
+            if ends_mid_run(j) {
+                if let Some(c) = (i + 1..j).rev().find(|&k| legs[k].1 == 0) {
+                    j = c;
                 }
-            };
+            }
+            let speed = Speed::MmPerSec(p.speed_mm_s);
+            let mut pts: Vec<(u16, u16)> = Vec::new();
+            let mut lit: Vec<bool> = Vec::new();
+            for k in i..j {
+                let (r, idx) = legs[k];
+                if idx == 0 {
+                    if k > i {
+                        lit.push(false); // jump between runs
+                    }
+                    pts.push(runs[r][0]);
+                } else if k == i {
+                    pts.push(runs[r][idx]);
+                }
+                pts.push(runs[r][idx + 1]);
+                lit.push(true);
+            }
+            let o = PathOpts { chained: legs[i].1 != 0, delay: if ends_mid_run(j) { opts.corner_delay } else { opts.delay }, ..opts };
+            let e = self.job.path(&pts, Some(&lit), speed, o)?;
+            sent_s += (i..j).map(|k| lens_mm[k] / p.speed_mm_s).sum::<f64>();
+            if j == n {
+                sent_s = total_s;
+            }
+            if let Some(cb) = self.progress.as_mut() {
+                cb(MarkProgress { sent_s, total_s });
+            }
             vectors += e.commands;
             total_us += e.us;
             i = j;

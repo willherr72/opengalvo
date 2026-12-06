@@ -39,7 +39,7 @@ pub use field::Field;
 pub use job::{Emitted, Job, Limits, PathOpts, Speed, WiggleLoad, MAX_SEGS, SEG_MIN, SEG_TIME};
 pub use laser::{Laser, Power};
 pub use config::MachineConfig;
-pub use machine::{Machine, MarkParams, MarkReport};
+pub use machine::{Machine, MarkParams, MarkProgress, MarkReport, MAX_VECTOR_US};
 pub use protocol::{cmd, parse, set_power_0210, set_power_raw};
 pub use usb::{Board, BoardError, Transport, VID, PID};
 
