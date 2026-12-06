@@ -1,0 +1,345 @@
+//! Machine safety sequences against fake boards. Nothing here touches hardware.
+mod common;
+use common::*;
+use dbk2jp::profile::{power_byte, tbk_dpss};
+use dbk2jp::usb::{Board, BoardError, Result, Transport, Xfer};
+use dbk2jp::{Job, Machine, MachineConfig, MarkParams};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+fn unlocked() -> (Board, Arc<Mutex<Vec<Wire>>>) {
+    scripted_board(|c| status_reply(c, 2))
+}
+
+fn fast(m: &mut Machine) {
+    m.set_pacing(0.0, 1.0);
+}
+
+fn ep2(log: &Arc<Mutex<Vec<Wire>>>) -> Vec<Vec<u8>> {
+    log.lock().unwrap().iter().filter(|w| w.ep == 0x02).map(|w| w.bytes.clone()).collect()
+}
+
+fn is_mo_on(b: &[u8]) -> bool {
+    b.len() >= 12 && b[0] == 0x02 && b[1] == 0x11 && b[4] == 0x01 && b[5] == 0x00
+}
+
+fn park0() -> (u16, u16) {
+    MachineConfig::default().field().to_counts(0.0, 0.0, true).unwrap()
+}
+
+fn params(power: f64) -> MarkParams {
+    MarkParams { power_pct: power, speed_mm_s: 500.0, freq_khz: 30.0 }
+}
+
+/// Three short segments starting at the field centre (so every arm parks at the same point).
+fn segs() -> Vec<((f64, f64), (f64, f64))> {
+    vec![((0.0, 0.0), (5.0, 0.0)), ((5.0, 1.0), (0.0, 1.0)), ((0.0, 2.0), (5.0, 2.0))]
+}
+
+fn label(b: &[u8], a0: &[u8], a66: &[u8], hdr: &[u8], off: &[u8]) -> &'static str {
+    if b == a0 {
+        "A0"
+    } else if b == a66 {
+        "A66"
+    } else if b == hdr {
+        "H"
+    } else if b == off {
+        "L"
+    } else {
+        "V"
+    }
+}
+
+fn labels(log: &Arc<Mutex<Vec<Wire>>>, skip: usize) -> Vec<&'static str> {
+    let p = tbk_dpss();
+    let park = park0();
+    let a0 = p.arm_batch(0x00, park);
+    let a66 = p.arm_batch(0x66, park);
+    let hdr = p.mark_header(0x66, 30.0, park);
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let mut out: Vec<&'static str> = Vec::new();
+    for b in ep2(log).iter().skip(skip) {
+        let l = label(b, &a0, &a66, &hdr, &off);
+        if !(l == "V" && out.last() == Some(&"V")) {
+            out.push(l);
+        }
+    }
+    out
+}
+
+fn unhex_batch(h: &str) -> Vec<u8> {
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap()).collect()
+}
+
+#[test]
+fn open_refuses_a_locked_board() {
+    let (b, log) = scripted_board(|c| status_reply(c, 0));
+    assert!(Machine::open(b, MachineConfig::default()).is_err());
+    assert!(ep2(&log).is_empty(), "nothing may go on EP 0x02 for a locked board");
+}
+
+#[test]
+fn open_refuses_an_unknown_profile() {
+    let (b, log) = unlocked();
+    let cfg = MachineConfig { profile: "nope".into(), ..MachineConfig::default() };
+    assert!(Machine::open(b, cfg).is_err());
+    assert!(ep2(&log).is_empty());
+}
+
+#[test]
+fn open_disarms_first() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let first = ep2(&log).into_iter().next().expect("open must disarm");
+    assert_eq!(first, tbk_dpss().arm_batch(0x00, park0()));
+}
+
+#[test]
+fn mark_arms_marks_then_disarms() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let skip = 0;
+    let r = m.mark_segments(&segs(), &params(40.0), &AtomicBool::new(false)).unwrap();
+    assert!(!r.stopped && r.vectors > 0);
+    assert_eq!(power_byte(40.0, &tbk_dpss()), 102);
+    assert_eq!(
+        labels(&log, skip),
+        ["A0", "L", "A0", "L", "A66", "L", "H", "V", "L", "A0", "L"]
+    );
+}
+
+#[test]
+fn zero_power_never_latches_above_zero() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    m.mark_segments(&segs(), &params(0.0), &AtomicBool::new(false)).unwrap();
+    let a0 = tbk_dpss().arm_batch(0x00, park0());
+    let arms: Vec<_> = ep2(&log).into_iter().filter(|b| is_mo_on(b) && &b[2..4] == [0x11, 0x00]).collect();
+    assert!(arms.len() >= 3);
+    assert!(arms.iter().all(|b| *b == a0), "every arm pass must carry power byte 0");
+}
+
+#[test]
+fn outside_field_is_refused_before_any_write() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let before = log.lock().unwrap().len();
+    let bad = vec![((0.0, 0.0), (150.0, 0.0))];
+    assert!(m.mark_segments(&bad, &params(40.0), &AtomicBool::new(false)).is_err());
+    assert_eq!(log.lock().unwrap().len(), before, "no write of any kind");
+}
+
+#[test]
+fn bad_parameters_are_refused_before_any_write() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let before = log.lock().unwrap().len();
+    let stop = AtomicBool::new(false);
+    let mut p = params(40.0);
+    p.freq_khz = 31.0;
+    assert!(m.mark_segments(&segs(), &p, &stop).is_err(), "frequency outside the profile");
+    p = params(40.0);
+    p.speed_mm_s = 0.0;
+    assert!(m.mark_segments(&segs(), &p, &stop).is_err(), "zero speed");
+    p.speed_mm_s = -5.0;
+    assert!(m.mark_segments(&segs(), &p, &stop).is_err(), "negative speed");
+    assert!(m.mark_segments(&[], &params(40.0), &stop).is_err(), "no segments");
+    assert_eq!(log.lock().unwrap().len(), before);
+}
+
+/// Fake board that records every attempted write (also failed ones), can fail
+/// EP 0x02 writes after `fail_after` successes and can raise a stop flag after
+/// the n-th EP 0x02 write.
+struct Probe {
+    attempts: Arc<Mutex<Vec<(u8, Vec<u8>, bool)>>>,
+    last_cmd: Vec<u8>,
+    ep2_seen: usize,
+    fail_after: Option<usize>,
+    stop_after: Option<(usize, Arc<AtomicBool>)>,
+}
+
+impl Transport for Probe {
+    fn path(&self) -> String {
+        "probe".into()
+    }
+    fn xfer(&mut self, ep: u8, payload: &[u8], read_len: usize, _t: u32) -> Result<Xfer> {
+        if read_len > 0 {
+            let data = status_reply(&self.last_cmd, 2);
+            let moved = data.len();
+            return Ok(Xfer { nt: 0, usbd: 0, data, moved });
+        }
+        let mut ok = true;
+        if ep == 0x02 {
+            if self.fail_after.map_or(false, |n| self.ep2_seen >= n) {
+                ok = false;
+            }
+            self.ep2_seen += 1;
+            if let Some((n, flag)) = &self.stop_after {
+                if self.ep2_seen == *n {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        } else {
+            self.last_cmd = payload.to_vec();
+        }
+        self.attempts.lock().unwrap().push((ep, payload.to_vec(), ok));
+        if ok {
+            Ok(Xfer { nt: 0, usbd: 0, data: Vec::new(), moved: payload.len() })
+        } else {
+            Err(BoardError::Transfer("probe write failure".into()))
+        }
+    }
+    fn abort_pipe(&mut self, _ep: u8) -> bool {
+        true
+    }
+    fn reset_pipe(&mut self, _ep: u8) -> bool {
+        true
+    }
+    fn close(&mut self) {}
+}
+
+type Attempts = Arc<Mutex<Vec<(u8, Vec<u8>, bool)>>>;
+
+fn probe(fail_after: Option<usize>, stop_after: Option<(usize, Arc<AtomicBool>)>) -> (Board, Attempts) {
+    let attempts: Attempts = Arc::new(Mutex::new(Vec::new()));
+    let t = Probe { attempts: attempts.clone(), last_cmd: vec![], ep2_seen: 0, fail_after, stop_after };
+    (Board::with_transport(Box::new(t)), attempts)
+}
+
+#[test]
+fn write_failure_still_shuts_down() {
+    // open = 2 EP2 writes, arm 0x00 = 2, arm 0x66 = 2, header = 1: writes 1..=7 succeed,
+    // the 8th (first vector chunk) fails and so does everything after it.
+    let (b, att) = probe(Some(7), None);
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let r = m.mark_segments(&segs(), &params(40.0), &AtomicBool::new(false));
+    assert!(r.is_err());
+    m.shutdown();
+    let a = att.lock().unwrap();
+    let ep2s: Vec<_> = a.iter().filter(|(ep, _, _)| *ep == 0x02).collect();
+    let first_fail = ep2s.iter().position(|(_, _, ok)| !*ok).expect("a write must have failed");
+    assert_eq!(first_fail, 7);
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let a0 = tbk_dpss().arm_batch(0x00, park0());
+    let after: Vec<&Vec<u8>> = ep2s[first_fail + 1..].iter().map(|(_, b, _)| b).collect();
+    assert!(after.iter().any(|b| **b == off), "laser_off must be attempted after the failure");
+    assert!(after.iter().any(|b| **b == a0), "arm(0x00) must be attempted after the failure");
+}
+
+#[test]
+fn shutdown_attempts_every_step_when_everything_fails() {
+    let (b, att) = probe(Some(2), None); // open's disarm succeeds, then every EP2 write fails
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let n0 = att.lock().unwrap().len();
+    m.shutdown();
+    let a = att.lock().unwrap();
+    let new: Vec<_> = a[n0..].iter().collect();
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let a0 = tbk_dpss().arm_batch(0x00, park0());
+    assert!(new.iter().any(|(ep, b, ok)| *ep == 0x02 && *b == off && !*ok));
+    assert!(new.iter().any(|(ep, b, ok)| *ep == 0x02 && *b == a0 && !*ok), "disarm attempted");
+    assert!(new.iter().any(|(ep, b, _)| *ep == 0x06 && b[0] == 0x01 && b[1] == 0x11), "red off attempted");
+}
+
+#[test]
+fn red_trace_never_enables_mo() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (b, att) = probe(None, Some((7, stop.clone())));
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let n0 = att.lock().unwrap().len();
+    let sq = vec![(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0)];
+    m.red_trace(&[sq], 1500.0, &stop).unwrap();
+    let a = att.lock().unwrap();
+    let new = &a[n0..];
+    let mut outs = Vec::new();
+    for (ep, bytes, _) in new {
+        if *ep == 0x06 && bytes[0] == 0x01 && bytes[1] == 0x11 {
+            outs.push(bytes[4..6].to_vec());
+        }
+        if *ep == 0x02 {
+            for f in bytes.chunks(12) {
+                let id = u16::from_be_bytes([f[0], f[1]]);
+                assert_ne!(id, 0x0243, "no lit vector during a red trace");
+                if id == 0x0211 {
+                    assert_eq!(&f[4..6], [0, 0], "MO must stay off");
+                }
+            }
+        }
+    }
+    assert_eq!(outs.first().unwrap(), &vec![0, 1], "OUT0 on first");
+    assert_eq!(outs.last().unwrap(), &vec![0, 0], "OUT0 off last");
+    assert!(new.iter().filter(|(ep, b, _)| *ep == 0x02 && b[1] == 0x41).count() >= 2, "traced at least twice");
+}
+
+#[test]
+fn stop_flag_ends_mark_early_and_disarms() {
+    // writes: open 2, arm 0x00 2, arm 0x66 2, header 1, first chunk = 8th.
+    let stop = Arc::new(AtomicBool::new(false));
+    let (b, att) = probe(None, Some((8, stop.clone())));
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    m.set_pacing(0.0, 0.001); // one segment per chunk
+    let r = m.mark_segments(&segs(), &params(40.0), &stop).unwrap();
+    assert!(r.stopped);
+    let a = att.lock().unwrap();
+    let ep2s: Vec<&Vec<u8>> = a.iter().filter(|(ep, _, _)| *ep == 0x02).map(|(_, b, _)| b).collect();
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let a0 = tbk_dpss().arm_batch(0x00, park0());
+    // 8 writes up to and including the first chunk, then laser_off, arm(0x00), laser_off.
+    assert_eq!(ep2s.len(), 8 + 3);
+    assert_eq!(*ep2s[8], off);
+    assert_eq!(*ep2s[9], a0);
+    assert_eq!(*ep2s[10], off);
+    assert_eq!(r.vectors, 2, "only the first segment was streamed (jump + line)");
+}
+
+#[test]
+fn red_and_laser_off_match_python() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let n0 = log.lock().unwrap().len();
+    m.red(true).unwrap();
+    m.red(false).unwrap();
+    let got: Vec<String> = log.lock().unwrap()[n0..]
+        .iter()
+        .map(|w| format!("{} {}", if w.ep == 0x02 { "ep2" } else { "ep6" }, hex(&w.bytes)))
+        .collect();
+    let golden = |n: &str| -> Vec<String> {
+        let p = format!("{}/tests/golden/{}.golden", env!("CARGO_MANIFEST_DIR"), n);
+        std::fs::read_to_string(p).unwrap().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    };
+    let mut want = golden("red_on");
+    want.extend(golden("red_off"));
+    assert_eq!(got, want);
+
+    // laser_off through the same Job type the Machine drives.
+    let (b2, log2) = unlocked();
+    let mut job = Job::new(b2, "fiber", Some(field_208_swap())).unwrap();
+    job.laser_off();
+    let got: Vec<String> = log2
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|w| format!("{} {}", if w.ep == 0x02 { "ep2" } else { "ep6" }, hex(&w.bytes)))
+        .collect();
+    assert_eq!(got, golden("laser_off"));
+}
+
+#[test]
+fn prototype_json_round_trips() {
+    let c = MachineConfig::from_prototype_json(include_str!("../../../prototype/tbk/machine.json")).unwrap();
+    assert_eq!((c.field_mm, c.swap_xy, c.negate_x, c.negate_y), (208.0, true, false, false));
+    assert_eq!(c.offset_mm, (0.0, 0.0));
+    let s = serde_json::to_string(&c).unwrap();
+    assert_eq!(serde_json::from_str::<MachineConfig>(&s).unwrap(), c);
+    assert!(MachineConfig::from_prototype_json("[1]").is_err());
+    assert!(MachineConfig::from_prototype_json("{\"field_mm\":\"x\"}").is_err());
+}

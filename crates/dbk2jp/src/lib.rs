@@ -19,9 +19,11 @@
 //! See API.md for the full surface and DBK2JP_PROTOCOL.md for the reverse
 //! engineering behind it.
 
+pub mod config;
 pub mod field;
 pub mod job;
 pub mod laser;
+pub mod machine;
 pub mod profile;
 pub mod protocol;
 pub mod unlock;
@@ -36,6 +38,8 @@ mod backend_libusb;
 pub use field::Field;
 pub use job::{Emitted, Job, Limits, PathOpts, Speed, WiggleLoad, MAX_SEGS, SEG_MIN, SEG_TIME};
 pub use laser::{Laser, Power};
+pub use config::MachineConfig;
+pub use machine::{Machine, MarkParams, MarkReport};
 pub use protocol::{cmd, parse, set_power_0210, set_power_raw};
 pub use usb::{Board, BoardError, Transport, VID, PID};
 
