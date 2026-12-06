@@ -49,7 +49,7 @@ impl Store {
 }
 
 /// Write to a temp file in the same directory, then rename over the target.
-fn write_json<T: Serialize + ?Sized>(path: &Path, v: &T) -> Result<(), String> {
+pub(crate) fn write_json<T: Serialize + ?Sized>(path: &Path, v: &T) -> Result<(), String> {
     let dir = path.parent().ok_or("bad path")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;

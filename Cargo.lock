@@ -2359,6 +2359,7 @@ version = "0.1.0"
 dependencies = [
  "dbk2jp",
  "engrave-core",
+ "image",
  "serde",
  "serde_json",
  "tauri",

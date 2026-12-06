@@ -1,4 +1,5 @@
 pub mod device;
+pub mod geometry;
 pub mod limits;
 pub mod store;
 pub mod watchdog;
@@ -221,7 +222,16 @@ pub fn run() {
             get_machine,
             save_machine,
             get_presets,
-            save_presets
+            save_presets,
+            geometry::import_file,
+            geometry::add_text,
+            geometry::list_font_families,
+            geometry::preview,
+            geometry::frame_loops,
+            geometry::job_summary,
+            geometry::grid_items,
+            geometry::save_project,
+            geometry::open_project
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
