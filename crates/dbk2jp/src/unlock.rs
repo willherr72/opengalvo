@@ -140,8 +140,51 @@ pub fn set(name: &str) -> Option<Vec<usize>> {
     })
 }
 
-/// Replay the arm sequence. True if the board then reports unlocked.
+/// Send one raw frame on EP 0x06, wait `gap`, and return the reply data
+/// (empty on any failure), like the Python `_ask_raw`.
+fn ask_raw(b: &mut Board, hx: &str, gap: f64) -> Vec<u8> {
+    let _ = b.xfer(EP_CTRL_OUT, &unhex(hx), 0, 2000);
+    sleep(Duration::from_secs_f64(gap));
+    b.read_status(EP_CTRL_IN, 800).unwrap_or_default()
+}
+
+/// Key-independent unlock for boards whose ATSHA204 slot-0 key differs from
+/// the one the replayed digest was captured against.
+///
+/// MAC mode 0 mixes in no serial number and no chip nonce, so the chip's
+/// answer to a fixed challenge is constant per board. Ask the chip for it, read
+/// it back from the 0x0108..0x010B result registers, hand it to the FPGA as the
+/// host digest, and issue the same MAC again: the comparison matches.
+pub fn unlock_echo(b: &mut Board) -> bool {
+    let mac_cmd = FRAMES[11].1;
+    let token = FRAMES[12].1;
+    ask_raw(b, mac_cmd, 0.08);
+    ask_raw(b, token, 0.08);
+    let mut res: Vec<u8> = Vec::new();
+    for op in ["0108", "0109", "010A", "010B"] {
+        let r = ask_raw(b, &format!("{}{}", op, "00".repeat(10)), 0.02);
+        if r.len() >= 12 {
+            res.extend_from_slice(&r[2..12]);
+        } else if r.len() > 2 {
+            res.extend_from_slice(&r[2..]);
+        }
+    }
+    let mac: Vec<u8> = res.into_iter().take(32).collect();
+    let mac_hex: String = mac.iter().map(|x| format!("{:02X}", x)).collect();
+    ask_raw(b, &format!("0C5D0000{}", mac_hex), 0.10);
+    ask_raw(b, mac_cmd, 0.08);
+    ask_raw(b, token, 0.10);
+    encrypt_state(b) == Some(2)
+}
+
+/// Unlock the board. With `indices == None`: return at once if already
+/// unlocked (encrypt state 2), else try the echo unlock, else fall back to
+/// replaying the captured minimal frames. With explicit indices, replay only
+/// those. True if the board then reports unlocked.
 pub fn unlock(b: &mut Board, indices: Option<&[usize]>, ep2: bool) -> bool {
+    if indices.is_none() && (encrypt_state(b) == Some(2) || unlock_echo(b)) {
+        return true;
+    }
     let idx: Vec<usize> = match indices {
         Some(v) => v.to_vec(),
         None => minimal(),
