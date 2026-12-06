@@ -19,6 +19,3 @@ libusb = ["dep:rusb"]
 [target.'cfg(unix)'.dependencies]
 rusb = { version = "0.9", optional = true }
 
-[profile.release]
-opt-level = 3
-lto = true
