@@ -13,7 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const WATCHDOG_MSG: &str = "Safety watchdog not running \u{2014} build it with `cargo build -p watchdog`";
+/// Why Fire/Dry run are refused without the watchdog, with the fix that fits
+/// this build: a dev build lacks the sidecar, an installed app lost it.
+pub const WATCHDOG_MSG: &str = if cfg!(debug_assertions) {
+    "Safety watchdog not running \u{2014} build it with `npm run build:watchdog`"
+} else {
+    "Safety watchdog not running \u{2014} the safety watchdog (opengalvo-watchdog.exe) is missing next to the app: reinstall, or check antivirus quarantine"
+};
 const RED_SPEED_MM_S: f64 = 400.0;
 const ORIENT_MAX: Duration = Duration::from_secs(20);
 
@@ -24,7 +30,6 @@ pub enum Activity {
     Framing,
     DryRun,
     Firing { pass: usize, passes: usize },
-    Grid,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -268,11 +273,6 @@ impl Device {
 
     pub fn status(&self) -> DeviceStatus {
         self.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    /// The flag the Tauri `stop` command sets directly.
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
     }
 
     /// Quit: stop any activity, shut the laser down, wait for the thread (at
@@ -1026,5 +1026,236 @@ mod tests {
         r.wait("idle2", |_| r.dev.status().activity == Activity::Idle && !r.dev.is_busy());
         assert!(r.errors().is_empty(), "{:?}", r.errors());
         assert!(r.dev.quit_and_join(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn watchdog_message_fits_the_build() {
+        if cfg!(debug_assertions) {
+            assert!(WATCHDOG_MSG.contains("npm run build:watchdog"), "{WATCHDOG_MSG}");
+        } else {
+            assert!(WATCHDOG_MSG.contains("reinstall") && WATCHDOG_MSG.contains("opengalvo-watchdog.exe"), "{WATCHDOG_MSG}");
+        }
+        assert!(!WATCHDOG_MSG.contains("cargo build -p watchdog"));
+    }
+
+    /// Simulated end to end: PNG file -> import -> job summary -> Fire through
+    /// the `fire` command's path -> exact wire sequence on a fake board; then a
+    /// dry run of the same item through the `dry_run` command's path.
+    mod e2e {
+        use super::*;
+        use crate::geometry::{import_file_inner, job_summary_inner};
+        use dbk2jp::profile::tbk_dpss;
+        use dbk2jp::{cmd, set_power_raw};
+        use engrave_core::Item;
+
+        fn cmds(b: &[u8]) -> Vec<[u16; 6]> {
+            b.chunks(12).map(|c| std::array::from_fn(|i| u16::from_be_bytes([c[i * 2], c[i * 2 + 1]]))).collect()
+        }
+
+        /// Name one EP 0x02 batch: L (laser_off), R (red beam header),
+        /// A<byte> (arm pass), H (mark header), V (vectors only), else `?`.
+        fn label(b: &[u8]) -> String {
+            let off: Vec<u8> = [cmd(0x0211, 0x1100, 0, 0, 0, 0), cmd(0x0210, 0, 0, 0, 0, 0), cmd(0x0217, 0, 0, 0, 0, 0), cmd(0x0208, 0, 0, 0, 0, 0)].concat();
+            let red: Vec<u8> = [cmd(0x0211, 0x1100, 0, 0, 0, 0), set_power_raw(30.0, 0, 0, 0.0), cmd(0x0217, 0, 0, 0, 0, 0), cmd(0x0208, 0, 0, 0, 0, 0)].concat();
+            let c = cmds(b);
+            if b == off.as_slice() {
+                return "L".into();
+            }
+            if b == red.as_slice() {
+                return "R".into();
+            }
+            if c.iter().all(|x| x[0] == 0x0241 || x[0] == 0x0243) {
+                return "V".into();
+            }
+            if c.len() == 15 && c[0] == [0x0211, 0x1100, 0x0100, 0, 0, 0] {
+                let park = (c[4][2], c[4][3]);
+                if let Some(byte) = (0..=255u8).find(|&x| tbk_dpss().arm_batch(x, park) == b) {
+                    return format!("A{byte:02X}");
+                }
+            }
+            if c.first() == Some(&[0x0211, 0x3300, 0x0100, 8000, 0, 0]) {
+                let start = (c[c.len() - 1][2], c[c.len() - 1][3]);
+                if tbk_dpss().mark_header(0x66, 30.0, start) == b {
+                    return "H".into();
+                }
+            }
+            format!("?{:04X}", c.first().map_or(0, |x| x[0]))
+        }
+
+        /// Labels of the EP 0x02 batches from `skip` on, runs of V collapsed.
+        fn labels(log: &[(u8, Vec<u8>)], skip: usize) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for (_, b) in log.iter().skip(skip).filter(|(ep, _)| *ep == 0x02) {
+                let l = label(b);
+                if !(l == "V" && out.last().map(String::as_str) == Some("V")) {
+                    out.push(l);
+                }
+            }
+            out
+        }
+
+        fn wait_long(r: &Rig, what: &str, f: impl Fn(&[DeviceEvent]) -> bool) {
+            let end = Instant::now() + Duration::from_secs(90);
+            while Instant::now() < end {
+                if f(&r.events.lock().unwrap()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("timed out waiting for {what}; events: {:?}", r.events.lock().unwrap());
+        }
+
+        /// A 200 px black disc on white, encoded in memory, written to a temp dir,
+        /// imported at 20 mm wide with power 40 % and speed 500 mm/s.
+        fn disc_item() -> Item {
+            let n = 200u32;
+            let c = n as f64 / 2.0;
+            let img = image::GrayImage::from_fn(n, n, |x, y| {
+                let (dx, dy) = (x as f64 - c, y as f64 - c);
+                image::Luma([if dx * dx + dy * dy < (c * 0.6) * (c * 0.6) { 0u8 } else { 255u8 }])
+            });
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let dir = std::env::temp_dir().join(format!("opengalvo-e2e-{}-{:?}", std::process::id(), std::thread::current().id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("disc.png");
+            std::fs::write(&path, &png).unwrap();
+            let mut item = import_file_inner(path.to_str().unwrap(), 20.0).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            item.settings.power_pct = 40.0;
+            item.settings.speed_mm_s = 500.0;
+            item
+        }
+
+        /// Every vector coordinate of the EP 0x02 batches from `skip` on, in mm.
+        fn vector_points(log: &[(u8, Vec<u8>)], skip: usize, ids: &[u16]) -> Vec<(f64, f64)> {
+            let field = MachineConfig::default().field();
+            log.iter()
+                .skip(skip)
+                .filter(|(ep, b)| *ep == 0x02 && label(b) == "V")
+                .flat_map(|(_, b)| cmds(b))
+                .filter(|c| ids.contains(&c[0]))
+                .map(|c| field.to_mm(c[2] as f64, c[3] as f64))
+                .collect()
+        }
+
+        fn assert_inside(pts: &[(f64, f64)], bb: &engrave_core::BBox, what: &str) {
+            let half = MachineConfig::default().field_mm / 2.0;
+            let tol = 0.01; // one galvo count is ~0.003 mm on a 208 mm field
+            for &(x, y) in pts {
+                assert!(x.abs() <= half && y.abs() <= half, "{what} ({x}, {y}) outside the field");
+                assert!(
+                    x >= bb.x0 - tol && x <= bb.x1 + tol && y >= bb.y0 - tol && y <= bb.y1 + tol,
+                    "{what} ({x}, {y}) outside the job bbox {bb:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn png_import_to_fire_on_a_fake_board() {
+            let cfg = MachineConfig::default();
+            let item = disc_item();
+            assert!(!item.shape.closed.is_empty(), "the disc traced to a closed outline");
+
+            let s = job_summary_inner(&[item.clone()], &cfg);
+            assert_eq!(s.error, None);
+            assert_eq!(s.passes.len(), 1, "{s:?}");
+            assert!(s.estimate_s > 0.0, "{s:?}");
+            assert_eq!((s.passes[0].power_pct, s.passes[0].speed_mm_s), (40.0, 500.0));
+
+            let r = rig();
+            r.ready(); // Connect + watchdog alive
+            let open_len = r.log.lock().unwrap().len();
+            // Exactly what the `fire` command does: claim, compile, queue.
+            r.dev.send_job(|| crate::fire_cmd(&[item.clone()], &cfg)).unwrap();
+            wait_long(&r, "done", |e| e.iter().any(|x| matches!(x, DeviceEvent::Done { .. })));
+            let log = r.log.lock().unwrap().clone();
+
+            let l = labels(&log, 0);
+            assert_eq!(
+                l,
+                ["L", "A00", "L", /* fire: */ "A00", "L", "A66", "L", "H", "V", "L", "A00", "L"],
+                "open = laser_off + arm(0x00); fire = arm(0x00), arm(0x66), header, vectors, laser_off, arm(0x00)"
+            );
+            assert_eq!(labels(&log, open_len)[..3], ["A00", "L", "A66"], "the fire's batches start after open");
+
+            let bb = match crate::fire_cmd(&[item.clone()], &cfg).unwrap() {
+                Cmd::Fire(j) => j.bbox.expect("job bbox"),
+                _ => unreachable!(),
+            };
+            let lit = vector_points(&log, open_len, &[0x0243]);
+            assert!(lit.len() > 100, "mark vectors were sent: {}", lit.len());
+            assert_inside(&lit, &bb, "mark vector");
+            assert_inside(&vector_points(&log, open_len, &[0x0241]), &bb, "jump");
+
+            let ev = r.events.lock().unwrap().clone();
+            let done: Vec<_> = ev.iter().filter(|e| matches!(e, DeviceEvent::Done { .. })).collect();
+            assert_eq!(done.len(), 1);
+            assert!(matches!(done[0], DeviceEvent::Done { stopped: false, warnings } if warnings.is_empty()), "{done:?}");
+            assert!(r.errors().is_empty(), "{:?}", r.errors());
+            assert!(ev.iter().any(|e| matches!(e, DeviceEvent::Status(s) if s.activity == Activity::Firing { pass: 1, passes: 1 })));
+            assert!(ev.iter().any(|e| matches!(e, DeviceEvent::Progress { .. })), "progress was reported");
+            assert_eq!(r.dev.status().activity, Activity::Idle);
+            assert!(r.dev.quit_and_join(Duration::from_secs(10)));
+        }
+
+        #[test]
+        fn dry_run_of_the_same_item_only_traces_red() {
+            let cfg = MachineConfig::default();
+            let item = disc_item();
+            let r = rig();
+            r.ready();
+            let skip = r.log.lock().unwrap().len();
+            // Exactly what the `dry_run` command does.
+            let runs = match crate::dry_run_cmd(&[item.clone()], &cfg).unwrap() {
+                Cmd::DryRun(runs) => runs.len(),
+                _ => unreachable!(),
+            };
+            assert!(runs > 10);
+            r.dev.send_job(|| crate::dry_run_cmd(&[item.clone()], &cfg)).unwrap();
+            // Two full rounds of the trace.
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let n = r.log.lock().unwrap().iter().skip(skip).filter(|(ep, b)| *ep == 0x02 && b.len() >= 12 && b[..2] == [0x02, 0x41]).count();
+                if n >= 2 * runs {
+                    break;
+                }
+                assert!(Instant::now() < end, "trace never went round twice ({n} of {} batches)", 2 * runs);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // What the `stop` command does.
+            r.dev.request_stop();
+            r.dev.send(Cmd::Stop).unwrap();
+            r.wait("done", |e| e.iter().any(|x| matches!(x, DeviceEvent::Done { .. })));
+            r.wait("idle", |_| r.dev.status().activity == Activity::Idle && !r.dev.is_busy());
+            let log = r.log.lock().unwrap().clone();
+
+            let l = labels(&log, skip);
+            assert_eq!(l, ["R", "V", "R"], "red header, red vectors, red header (off)");
+            for (_, b) in log.iter().skip(skip).filter(|(ep, _)| *ep == 0x02) {
+                for c in cmds(b) {
+                    assert_ne!(c[0], 0x0243, "no lit vector in a dry run");
+                    if c[0] == 0x0211 {
+                        assert_ne!(c[1], 0x3300, "no mark header in a dry run");
+                        assert_eq!(c[2], 0, "MO (arm) flag never set in a dry run");
+                    }
+                }
+            }
+            let outs: Vec<u16> = log.iter().skip(skip).filter(|(ep, b)| *ep == 0x06 && b[..2] == [0x01, 0x11]).map(|(_, b)| cmds(b)[0][2]).collect();
+            assert_eq!(outs.first(), Some(&1), "OUT0 on first: {outs:?}");
+            assert_eq!(outs.last(), Some(&0), "OUT0 off last: {outs:?}");
+            assert!(log.iter().skip(skip).filter(|(ep, b)| *ep == 0x06 && b[..2] == [0x01, 0x11]).all(|(_, b)| cmds(b)[0][1] == 0), "only port 0");
+
+            let bb = match crate::fire_cmd(&[item], &cfg).unwrap() {
+                Cmd::Fire(j) => j.bbox.expect("job bbox"),
+                _ => unreachable!(),
+            };
+            let pts = vector_points(&log, skip, &[0x0241]);
+            assert!(!pts.is_empty());
+            assert_inside(&pts, &bb, "red vector");
+            assert!(r.errors().is_empty(), "{:?}", r.errors());
+            assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, DeviceEvent::Done { stopped: true, warnings } if warnings.is_empty())));
+            assert!(r.dev.quit_and_join(Duration::from_secs(10)));
+        }
     }
 }

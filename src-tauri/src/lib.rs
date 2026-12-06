@@ -65,17 +65,25 @@ fn stop_frame(st: tauri::State<AppState>) -> Result<(), String> {
     st.device.send(Cmd::StopFrame)
 }
 
+/// The device command `dry_run` queues: a red trace of the job's actual runs.
+pub fn dry_run_cmd(items: &[Item], cfg: &MachineConfig) -> Result<Cmd, String> {
+    let job = compile(items, &limits::job_limits(cfg))?;
+    Ok(Cmd::DryRun(job.passes.into_iter().flat_map(|p| p.runs).collect()))
+}
+
+/// The device command `fire` queues: the compiled job.
+pub fn fire_cmd(items: &[Item], cfg: &MachineConfig) -> Result<Cmd, String> {
+    Ok(Cmd::Fire(compile(items, &limits::job_limits(cfg))?))
+}
+
 #[tauri::command(async)]
 fn dry_run(st: tauri::State<AppState>, items: Vec<Item>) -> Result<(), String> {
-    st.device.send_job(|| {
-        let job = compile(&items, &limits::job_limits(&st.store.machine()))?;
-        Ok(Cmd::DryRun(job.passes.into_iter().flat_map(|p| p.runs).collect()))
-    })
+    st.device.send_job(|| dry_run_cmd(&items, &st.store.machine()))
 }
 
 #[tauri::command(async)]
 fn fire(st: tauri::State<AppState>, items: Vec<Item>) -> Result<(), String> {
-    st.device.send_job(|| Ok(Cmd::Fire(compile(&items, &limits::job_limits(&st.store.machine()))?)))
+    st.device.send_job(|| fire_cmd(&items, &st.store.machine()))
 }
 
 #[tauri::command]
