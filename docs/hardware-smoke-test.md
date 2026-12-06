@@ -78,10 +78,22 @@ Goggles on, lid closed, black-marker cardboard on the bed.
 10. **Stop mid-job**: Fire a job of several seconds, press Stop after 2 s.
     Supply current returns to idle within about 2 s.
     - Result: ______ (time to stop: ____ s)
-11. **Kill test with watchdog**: Fire a long job (about 20 s), then after about
-    3 s end the OpenGalvo process in Task Manager. Pass = supply current back
-    to idle within about 2 s, and `watchdog.log` in
-    `%APPDATA%\com.herrlabs.opengalvo` shows the shutdown.
+11. **Kill test with watchdog**: first confirm `opengalvo-watchdog.exe` is
+    running (Task Manager → Details tab) and the app shows Watchdog green.
+    Fire a long job (about 20 s), then after about 3 s kill ONLY the app
+    process, not the watchdog:
+    - Task Manager → **Details** tab → right-click `opengalvo-app.exe` →
+      **End task** (NOT "End process tree"); or
+    - in a terminal: `taskkill /F /IM opengalvo-app.exe` (no `/T`).
+
+    Do not use End task on the "OpenGalvo" group in the Processes tab: Windows
+    groups the watchdog (and WebView2) under it and kills them together, which
+    makes this test meaningless.
+    Pass = supply current back to idle within about 5 s (the watchdog reopens
+    the board, unlocks, silences and disarms): record the time. `watchdog.log`
+    in `%APPDATA%\com.herrlabs.opengalvo` shows the shutdown. If the supply
+    current is still up 10 s after the kill, run `opengalvo-smoke off`
+    immediately (see step 5).
     - Result: current back to idle after ____ s; watchdog.log shows shutdown: yes / no
 
 ## Sign-off

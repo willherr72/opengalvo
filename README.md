@@ -64,9 +64,17 @@ outline), slide the part under the red trace, then **Fire** and confirm. Use
 ## Building from source
 
 Prerequisites: Rust (stable, MSVC toolchain on Windows), Node 24 and npm.
+Put `%USERPROFILE%\.cargo\bin` on your `PATH` (rustup does this by default;
+open a new terminal after installing) so `cargo` and `rustc` are found.
+
+The app crate bundles the watchdog, so build it once before any plain `cargo`
+command (`npm run tauri dev`/`build` do this automatically). Without it,
+`cargo build`/`cargo test` stop with "Missing
+src-tauri/binaries/opengalvo-watchdog-<triple>.exe".
 
 ```
 npm install
+npm run build:watchdog # once, before cargo build/test
 npm run tauri dev      # run the app (builds the watchdog first)
 npm run tauri build    # installers under target/release/bundle/
 npm test               # UI tests
