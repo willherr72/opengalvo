@@ -532,7 +532,8 @@ fn check_runs_layout(chunk_s: f64) {
 #[test]
 fn mark_runs_jumps_only_between_runs() {
     check_runs_layout(0.004); // chunks never span two runs
-    check_runs_layout(0.011); // first chunk covers legs 0-3, ends mid-run 1, is cut back to leg 3
+    // Each run models as 11 ms (0.9 ms jump + 10 ms lit + 0.1 ms dwell); run 1 opens with 4.9 ms.
+    check_runs_layout(0.013); // first chunk covers legs 0-3, ends mid-run 1, is cut back to leg 3
     check_runs_layout(1.0); // everything in one chunk
 }
 
@@ -598,4 +599,133 @@ fn segments_and_path_still_match() {
     let cmds = run_cmds(&ep2(&log));
     let id = |c: &Vec<u8>| ((c[0] as u16) << 8) | c[1] as u16;
     assert_eq!(cmds.iter().filter(|c| id(c) == 0x0243).count(), 3);
+}
+
+#[test]
+fn check_runs_refuses_like_mark_runs_and_never_writes() {
+    let (b, log) = unlocked();
+    let m = Machine::open(b, MachineConfig::default()).unwrap();
+    let n = log.lock().unwrap().len();
+    let ok = vec![(0.0, 0.0), (1.0, 0.0)];
+    assert!(m.check_runs(&[ok.clone()], &params(40.0)).is_ok());
+    let mut p = params(40.0);
+    p.freq_khz = 31.0;
+    assert!(m.check_runs(&[ok.clone()], &p).unwrap_err().contains("frequency"));
+    assert!(m.check_runs(&[], &params(40.0)).is_err());
+    assert!(m.check_runs(&[ok.clone(), vec![(0.0, 0.0)]], &params(40.0)).is_err());
+    assert!(m.check_runs(&[ok.clone(), vec![(0.0, 0.0), (f64::NAN, 0.0)]], &params(40.0)).is_err());
+    assert!(m.check_runs(&[ok, vec![(0.0, 0.0), (150.0, 0.0)]], &params(40.0)).is_err());
+    let mut slow = params(40.0);
+    slow.speed_mm_s = 100.0;
+    let e = m.check_runs(&[vec![(0.0, 0.0), (20.0, 0.0)]], &slow).unwrap_err();
+    assert!(e.contains("one vector can hold: split"), "{e}");
+    assert_eq!(log.lock().unwrap().len(), n, "check_runs writes nothing");
+}
+
+#[test]
+fn chunks_count_jump_and_dwell_time() {
+    // 400 runs of 0.5 mm at 2000 mm/s: 250 us lit, but each run also costs a
+    // 600 us jump, a 300 us jump delay and a 100 us run-end dwell (1250 us).
+    // Lit time alone is 0.1 s (one chunk at chunk_s 0.1); real time is 0.5 s.
+    let (b, _log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    m.set_pacing(0.0, 0.1);
+    let ev = Arc::new(Mutex::new(0usize));
+    let e2 = ev.clone();
+    m.set_progress(Some(Box::new(move |_| *e2.lock().unwrap() += 1)));
+    let runs: Vec<Vec<(f64, f64)>> = (0..400).map(|k| {
+        let y = -20.0 + k as f64 * 0.1;
+        vec![(0.0, y), (0.5, y)]
+    }).collect();
+    let p = MarkParams { power_pct: 40.0, speed_mm_s: 2000.0, freq_khz: 30.0 };
+    m.mark_runs(&runs, &p, &AtomicBool::new(false)).unwrap();
+    let chunks = *ev.lock().unwrap();
+    assert!(chunks >= 4, "0.5 s of board time in 0.1 s chunks, got {chunks} chunk(s)");
+}
+
+#[test]
+fn paced_time_includes_jump_and_run_end_dwells() {
+    // Fiber profile: no arm passes, so the real-time pacing stays short.
+    // 500 runs of 0.1 mm at 2000 mm/s: Param0 is ~50 us lit + 600 us jump per
+    // run (0.325 s), Param4 adds 300 us jump delay + 100 us dwell per run
+    // (0.2 s). laser_off must wait for both plus the 0.3 s tail.
+    type Times = Arc<Mutex<Vec<(std::time::Instant, Vec<u8>)>>>;
+    let times: Times = Arc::new(Mutex::new(Vec::new()));
+    let t = Probe {
+        attempts: Arc::new(Mutex::new(Vec::new())),
+        last_cmd: vec![],
+        ep2_seen: 0,
+        fail_after: None,
+        stop_after: None,
+        times: Some(times.clone()),
+    };
+    let cfg = MachineConfig { profile: "fiber".into(), ..MachineConfig::default() };
+    let mut m = Machine::open(Board::with_transport(Box::new(t)), cfg.clone()).unwrap();
+    m.set_pacing(1.0, 1.0);
+    let runs: Vec<Vec<(f64, f64)>> = (0..500).map(|k| {
+        let y = -25.0 + k as f64 * 0.1;
+        vec![(0.0, y), (0.1, y)]
+    }).collect();
+    let p = MarkParams { power_pct: 40.0, speed_mm_s: 2000.0, freq_khz: 30.0 };
+    let fiber = dbk2jp::profile::standard_fiber();
+    let start = cfg.field().to_counts(0.0, -25.0, false).unwrap();
+    let hdr = fiber.mark_header(power_byte(40.0, &fiber), 30.0, start);
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    m.mark_runs(&runs, &p, &AtomicBool::new(false)).unwrap();
+    let w = times.lock().unwrap();
+    let h = w.iter().position(|(_, b)| *b == hdr).expect("header written");
+    let o = h + w[h..].iter().position(|(_, b)| *b == off).expect("laser_off after the job");
+    let gap = w[o].0.duration_since(w[h].0).as_secs_f64();
+    // Without the dwells the drain would end at ~0.625 s.
+    assert!(gap >= 0.3 + 500.0 * (600.0 + 400.0) * 1e-6, "laser_off {gap:.3}s after the header; need >= 0.8 s");
+}
+
+#[test]
+fn red_trace_counts_sends_raw_counts_with_red_only() {
+    let stop = Arc::new(AtomicBool::new(false));
+    // open = 3 EP2 writes, red on = 4th, loop writes 5 and 6, then stop.
+    let (b, att) = probe(None, Some((6, stop.clone())));
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let n0 = att.lock().unwrap().len();
+    assert!(m.red_trace_counts(&[vec![(1, 2)]], 0, &stop).is_err(), "zero vector time");
+    assert!(m.red_trace_counts(&[vec![(1, 2)]], 70_000, &stop).is_err(), "vector time over 16 bits");
+    assert!(m.red_trace_counts(&[vec![]], 500, &stop).is_err(), "no points");
+    assert_eq!(att.lock().unwrap().len(), n0, "refusals write nothing");
+    // Raw counts at the very edge of travel: no field mapping, swap or clamp.
+    let lp: Vec<(u16, u16)> = vec![(0x0000, 0x1000), (0xFFFF, 0x1000), (0xFFFF, 0xF000), (0x0000, 0x1000)];
+    m.red_trace_counts(&[lp.clone()], 750, &stop).unwrap();
+    let a = att.lock().unwrap();
+    let new = &a[n0..];
+    let (mut outs, mut vecs) = (Vec::new(), Vec::new());
+    for (ep, bytes, _) in new {
+        if *ep == 0x06 && bytes[0] == 0x01 && bytes[1] == 0x11 {
+            outs.push(bytes[4..6].to_vec());
+        }
+        if *ep == 0x02 {
+            for f in bytes.chunks(12) {
+                let w = |i: usize| u16::from_be_bytes([f[i], f[i + 1]]);
+                assert_ne!(w(0), 0x0243, "no lit vector during a red trace");
+                if w(0) == 0x0211 {
+                    assert_eq!(w(4), 0, "MO must stay off");
+                }
+                if w(0) == 0x0241 {
+                    vecs.push((w(2), w(4), w(6)));
+                }
+            }
+        }
+    }
+    assert_eq!(outs.first().unwrap(), &vec![0, 1], "OUT0 on first");
+    assert_eq!(outs.last().unwrap(), &vec![0, 0], "OUT0 off last");
+    assert_eq!(vecs.len(), 2 * lp.len(), "the loop was written twice");
+    for (k, v) in vecs.iter().enumerate() {
+        let (x, y) = lp[k % lp.len()];
+        assert_eq!(*v, (750, x, y));
+    }
+}
+
+#[test]
+fn arm_overhead_comes_from_the_profile() {
+    assert_eq!(tbk_dpss().arm_overhead_s(), 2.9);
+    assert_eq!(dbk2jp::profile::standard_fiber().arm_overhead_s(), 0.0);
 }

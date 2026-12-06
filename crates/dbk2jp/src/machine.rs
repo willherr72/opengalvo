@@ -11,7 +11,7 @@
 //! * once a job has armed anything, any error runs `shutdown` before returning.
 
 use crate::config::MachineConfig;
-use crate::job::{Job, PathOpts, Speed};
+use crate::job::{Job, PathOpts, Speed, SEG_MIN};
 use crate::profile::{self, power_byte, LaserProfile};
 use crate::protocol::{cmd, set_power_raw};
 use crate::unlock;
@@ -202,13 +202,41 @@ impl Machine {
             }
             blobs.push((blob, us_sum as f64 * 1e-6));
         }
+        self.trace_red(&blobs, stop)
+    }
+
+    /// Trace closed loops given in raw galvo counts (no field size, offset,
+    /// swap or mirror applied: calibration uses this to find them) with only
+    /// the red beam on until `stop` is set. Each move is one unlit vector of
+    /// `vector_us` (1..=65 535). Never arms; MO stays off.
+    pub fn red_trace_counts(&mut self, loops: &[Vec<(u16, u16)>], vector_us: u32, stop: &AtomicBool) -> Result<(), String> {
+        if !(1..=MAX_VECTOR_US).contains(&vector_us) {
+            return Err(format!("red trace vector time must be 1..={MAX_VECTOR_US} us, got {vector_us}"));
+        }
+        let mut blobs: Vec<(Vec<u8>, f64)> = Vec::new();
+        for l in loops.iter().filter(|l| !l.is_empty()) {
+            let mut blob = Vec::with_capacity(l.len() * 12);
+            for &p in l {
+                blob.extend(cmd(0x0241, vector_us as u16, p.0, p.1, 0, 0));
+            }
+            blobs.push((blob, (vector_us as u64 * l.len() as u64) as f64 * 1e-6));
+        }
+        if blobs.is_empty() {
+            return Err("red trace needs at least one point".into());
+        }
+        self.trace_red(&blobs, stop)
+    }
+
+    /// Red on, write `blobs` (with their vector time in seconds) round and
+    /// round until `stop`, then let the queue drain and turn red off.
+    fn trace_red(&mut self, blobs: &[(Vec<u8>, f64)], stop: &AtomicBool) -> Result<(), String> {
         if let Err(e) = self.red(true) {
             let _ = self.red(false);
             return Err(e);
         }
         let mut result = Ok(());
         'run: while !stop.load(Ordering::SeqCst) {
-            for (blob, secs) in &blobs {
+            for (blob, secs) in blobs {
                 if let Err(e) = self.job.board.write_data(blob) {
                     result = Err(e.to_string());
                     break 'run;
@@ -224,6 +252,8 @@ impl Machine {
     }
 
     /// Report vector time queued after each chunk (None to stop reporting).
+    /// The callback runs on the marking thread between chunks, with the laser
+    /// armed: it must return quickly (e.g. forward to a channel), never block.
     pub fn set_progress(&mut self, cb: Option<Box<dyn FnMut(MarkProgress) + Send>>) {
         self.progress = cb;
     }
@@ -255,6 +285,22 @@ impl Machine {
     /// Several lit polylines in ONE armed job: jump between runs, each run lit
     /// end to end. Every run needs two or more finite points inside the field.
     pub fn mark_runs(&mut self, runs_mm: &[Vec<(f64, f64)>], p: &MarkParams, stop: &AtomicBool) -> Result<MarkReport, String> {
+        let (runs, lens) = self.validate_runs(runs_mm, p)?;
+        self.park = runs[0][0];
+        self.start_mark(p, Work::Runs(&runs), &lens, stop)
+    }
+
+    /// Every refusal `mark_runs` would make, with no write of any kind: an
+    /// empty job, bad parameters (speed, a frequency outside the profile,
+    /// power), a run under two points, a non-finite or out-of-field point, or
+    /// a leg too long for one vector. Check every pass of a job with this
+    /// before firing the first one.
+    pub fn check_runs(&self, runs_mm: &[Vec<(f64, f64)>], p: &MarkParams) -> Result<(), String> {
+        self.validate_runs(runs_mm, p).map(|_| ())
+    }
+
+    /// The runs in counts plus every leg length (mm), or the first refusal.
+    fn validate_runs(&self, runs_mm: &[Vec<(f64, f64)>], p: &MarkParams) -> Result<(Vec<Vec<(u16, u16)>>, Vec<f64>), String> {
         if runs_mm.is_empty() {
             return Err("no runs to mark".into());
         }
@@ -277,8 +323,7 @@ impl Machine {
             runs.push(pts);
         }
         self.check_legs(&lens, p.speed_mm_s)?;
-        self.park = runs[0][0];
-        self.start_mark(p, Work::Runs(&runs), &lens, stop)
+        Ok((runs, lens))
     }
 
     /// Every leg is lit and its duration must fit the 16-bit field: refuse
@@ -287,7 +332,7 @@ impl Machine {
         for (i, len) in lens_mm.iter().enumerate() {
             if len / speed_mm_s > MAX_LEG_S {
                 return Err(format!(
-                    "segment {i} is {len:.2} mm at {speed_mm_s} mm/s = {:.0} ms, longer than the {:.1} ms one vector can hold:                      split the segment into shorter pieces or raise the speed",
+                    "segment {i} is {len:.2} mm at {speed_mm_s} mm/s = {:.0} ms, longer than the {:.1} ms one vector can hold: split the segment into shorter pieces or raise the speed",
                     len / speed_mm_s * 1e3,
                     MAX_LEG_S * 1e3
                 ));
@@ -346,6 +391,21 @@ impl Machine {
         // Flat leg table: (run, index in run). A leg is a run start when idx == 0.
         let legs: Vec<(usize, usize)> = runs.iter().enumerate().flat_map(|(r, v)| (0..v.len() - 1).map(move |k| (r, k))).collect();
         let total_s: f64 = lens_mm.iter().map(|l| l / p.speed_mm_s).sum();
+        // Every run opens with a jump (Param0 jump_speed + Param4 jump_delay)
+        // and its last leg carries the run-end dwell (Param4 delay).
+        let run_start = |k: usize| legs[k].1 == 0;
+        let run_end = |k: usize| legs[k].1 + 2 == runs[legs[k].0].len();
+        // Param4 dwells of leg k, which the Job's Param0 sum leaves out.
+        let dwell_us = |k: usize| {
+            (if run_start(k) { opts.jump_delay as u64 } else { 0 }) + (if run_end(k) { opts.delay as u64 } else { 0 })
+        };
+        // Modelled board time of leg k, so a chunk's model matches real time
+        // and a stop is honoured within about chunk_s, also for fills of tiny runs.
+        let leg_s = |k: usize| {
+            (lens_mm[k] / p.speed_mm_s).max(SEG_MIN)
+                + if run_start(k) { opts.jump_speed as f64 * 1e-6 } else { 0.0 }
+                + dwell_us(k) as f64 * 1e-6
+        };
         let mut sent_s = 0.0f64;
         let mut i = 0;
         let n = legs.len();
@@ -356,7 +416,7 @@ impl Machine {
             }
             let (mut j, mut acc) = (i, 0.0);
             while j < n && (j == i || acc < self.chunk_s) {
-                acc += lens_mm[j] / p.speed_mm_s;
+                acc += leg_s(j);
                 j += 1;
             }
             // A chunk that would end inside a run may not also hold earlier runs
@@ -399,7 +459,9 @@ impl Machine {
                 }
             }
             vectors += e.commands;
-            total_us += e.us;
+            // Pace on Param0 plus the Param4 dwells, so the drain before
+            // laser_off covers the jump delays and run-end dwells too.
+            total_us += e.us + (i..j).map(dwell_us).sum::<u64>();
             i = j;
             // Job paces at ~92 % of each chunk, so the backlog would grow without
             // bound: hold the queue to about one chunk of vector time.

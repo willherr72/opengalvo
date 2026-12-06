@@ -59,6 +59,23 @@ pub fn power_byte(pct: f64, profile: &LaserProfile) -> u8 {
 }
 
 impl LaserProfile {
+    /// Seconds one marking pass spends arming and disarming, on top of its
+    /// vectors and the 0.3 s drain: the source for estimates
+    /// (`engrave_core::Limits::arm_overhead_s`).
+    ///
+    /// Read from `Machine`'s sequence, not measured on hardware. One arm pass
+    /// is a reset (3 asks with 40 ms settles, ~0.12 s) + 0.5 s run + laser_off
+    /// + 0.3 s silence, ~0.94 s. A job arms twice (0x00 then the power byte),
+    /// resets once more before the header, and disarms once:
+    /// 2 x 0.94 + 0.12 + 0.94 ~= 2.9 s. Profiles that need no arming: 0.
+    pub fn arm_overhead_s(&self) -> f64 {
+        if self.needs_arm {
+            2.9
+        } else {
+            0.0
+        }
+    }
+
     /// EP 0x02 batch for one arm pass at `byte` (header + jump to park + 10 dwell vectors).
     pub fn arm_batch(&self, byte: u8, park: (u16, u16)) -> Vec<u8> {
         let mut v = Vec::new();
