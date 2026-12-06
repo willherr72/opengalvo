@@ -10,12 +10,12 @@ repository = "https://github.com/gamerpaddy/CtrlBSL"
 name = "dbk2jp"
 crate-type = ["rlib"]
 
+
 [features]
-default = []
-# Linux/macOS transport. Windows needs nothing: it talks to CYUSB3 through
-# DeviceIoControl, declared inline.
+default = ["libusb"]
+# libusb transport on every OS (WinUSB on Windows). Windows also keeps the
+# CYUSB3 DeviceIoControl backend as a second choice.
 libusb = ["dep:rusb"]
 
-[target.'cfg(unix)'.dependencies]
-rusb = { version = "0.9", optional = true }
-
+[dependencies]
+rusb = { version = "0.9", features = ["vendored"], optional = true }

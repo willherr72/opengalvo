@@ -73,8 +73,8 @@ impl LibusbTransport {
         let path = format!("usb:{}.{}", dev.bus_number(), dev.address());
         let mut handle = dev.open().map_err(|e| {
             BoardError::Open(format!(
-                "{}: {}. On Linux this is usually permissions: add a udev rule for \
-                 {:04x}:{:04x} or run as root",
+                "{}: {}. On Linux this is usually permissions (add a udev rule for \
+                 {:04x}:{:04x} or run as root); on Windows the board must be bound to WinUSB (Zadig)",
                 path, e, VID, PID
             ))
         })?;

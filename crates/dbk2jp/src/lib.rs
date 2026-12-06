@@ -28,7 +28,7 @@ pub mod usb;
 
 #[cfg(windows)]
 mod backend_win;
-#[cfg(all(unix, feature = "libusb"))]
+#[cfg(feature = "libusb")]
 mod backend_libusb;
 
 
@@ -38,49 +38,88 @@ pub use laser::{Laser, Power};
 pub use protocol::{cmd, parse, set_power_0210, set_power_raw};
 pub use usb::{Board, BoardError, Transport, VID, PID};
 
-/// Backend dispatch: one place that knows which transport this platform uses.
+/// Backends tried by `Board::open`, in order.
+pub fn backend_order() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["libusb", "cyusb3"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["libusb"]
+    }
+}
+
+/// Text for `BoardError::NotFound` after every backend failed to open.
+pub(crate) fn open_failure_message(errors: &[&str]) -> String {
+    let mut msg = format!("tried {}", errors.join("; "));
+    #[cfg(windows)]
+    msg.push_str(
+        ". Bind the board (USB 04B4:1004, SEA-LASER) to WinUSB with Zadig, \
+         or keep the vendor driver for the CYUSB3 path.",
+    );
+    msg
+}
+
+/// Backend dispatch: one place that knows which transports this platform uses.
 pub(crate) mod backend {
     #[allow(unused_imports)]
     use crate::usb::{BoardError, Result, Transport};
 
     pub fn open(path: Option<&str>, index: usize) -> Result<Box<dyn Transport>> {
-        #[cfg(windows)]
-        {
-            return Ok(Box::new(crate::backend_win::WinTransport::open(path, index)?));
+        let mut errors: Vec<String> = Vec::new();
+        for name in crate::backend_order() {
+            let attempt: Result<Box<dyn Transport>> = match *name {
+                #[cfg(feature = "libusb")]
+                "libusb" => crate::backend_libusb::LibusbTransport::open(path, index)
+                    .map(|t| Box::new(t) as Box<dyn Transport>),
+                #[cfg(windows)]
+                "cyusb3" => crate::backend_win::WinTransport::open(path, index)
+                    .map(|t| Box::new(t) as Box<dyn Transport>),
+                _ => Err(BoardError::Unsupported("backend not compiled in".into())),
+            };
+            match attempt {
+                Ok(t) => return Ok(t),
+                Err(e) => errors.push(format!("{}: {}", name, e)),
+            }
         }
-        #[cfg(all(unix, feature = "libusb"))]
-        {
-            return Ok(Box::new(crate::backend_libusb::LibusbTransport::open(
-                path, index,
-            )?));
-        }
-        #[cfg(not(any(windows, all(unix, feature = "libusb"))))]
-        {
-            let _ = (path, index);
-            Err(BoardError::Unsupported(
-                "build with --features libusb for a non-Windows transport".into(),
-            ))
-        }
+        let refs: Vec<&str> = errors.iter().map(|s| s.as_str()).collect();
+        Err(BoardError::NotFound(crate::open_failure_message(&refs)))
     }
 
     pub fn find_devices(any_vidpid: bool) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let _ = any_vidpid;
+        #[cfg(feature = "libusb")]
+        out.extend(crate::backend_libusb::find_devices(any_vidpid));
         #[cfg(windows)]
-        {
-            return crate::backend_win::find_devices(any_vidpid);
-        }
-        #[cfg(all(unix, feature = "libusb"))]
-        {
-            return crate::backend_libusb::find_devices(any_vidpid);
-        }
-        #[cfg(not(any(windows, all(unix, feature = "libusb"))))]
-        {
-            let _ = any_vidpid;
-            Vec::new()
-        }
+        out.extend(crate::backend_win::find_devices(any_vidpid));
+        out
     }
 }
 
 /// Every DBK2JP on this machine, as backend-specific path strings.
 pub fn find_devices(any_vidpid: bool) -> Vec<String> {
     backend::find_devices(any_vidpid)
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[test]
+    fn windows_tries_libusb_first() {
+        #[cfg(windows)]
+        assert_eq!(backend_order(), &["libusb", "cyusb3"]);
+        #[cfg(unix)]
+        assert_eq!(backend_order(), &["libusb"]);
+    }
+
+    #[test]
+    fn open_failure_names_zadig_on_windows() {
+        let msg = open_failure_message(&["libusb: not found", "cyusb3: not found"]);
+        #[cfg(windows)]
+        assert!(msg.contains("Zadig") && msg.contains("WinUSB"));
+        assert!(msg.contains("libusb: not found"));
+    }
 }
