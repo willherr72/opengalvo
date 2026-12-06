@@ -3,6 +3,10 @@
   import { open, save } from '@tauri-apps/plugin-dialog'
   import Canvas from './lib/Canvas.svelte'
   import ItemList from './lib/ItemList.svelte'
+  import SettingsPanel from './lib/SettingsPanel.svelte'
+  import TopBar from './lib/TopBar.svelte'
+  import Toasts from './lib/Toasts.svelte'
+  import { pushModal } from './lib/device'
   import { addItem, allItems, app, errText, initState, notify, setItems } from './lib/state.svelte'
   import type { Item, Project } from './lib/types'
 
@@ -24,6 +28,9 @@
     invoke<string[]>('list_font_families').then((f) => (families = f)).catch(() => {})
     return () => off?.()
   })
+
+  $effect(() => (widthAsk ? pushModal(() => (widthAsk = null)) : undefined))
+  $effect(() => (textAsk ? pushModal(() => (textAsk = null)) : undefined))
 
   async function guard<T>(fn: () => Promise<T>): Promise<T | undefined> {
     busy = true
@@ -103,11 +110,7 @@
 </script>
 
 <div class="shell">
-  <!-- TASK 6 SLOT: top bar (connection, Frame, Dry run, Fire, Stop) -->
-  <header class="top-slot" id="top-slot">
-    <span class="title">OpenGalvo</span>
-    <span class="ver">v{version}</span>
-  </header>
+  <TopBar {version} />
 
   <main>
     <aside class="items"><ItemList /></aside>
@@ -131,8 +134,7 @@
       <Canvas bind:this={canvas} />
     </section>
 
-    <!-- TASK 6 SLOT: right-hand settings panel -->
-    <aside class="settings-slot" id="settings-slot"></aside>
+    <aside class="settings-slot"><SettingsPanel /></aside>
   </main>
 </div>
 
@@ -171,14 +173,10 @@
   </div>
 {/if}
 
+<Toasts />
+
 <style>
   .shell { display: flex; flex-direction: column; height: 100%; }
-  .top-slot {
-    display: flex; align-items: center; gap: 10px; min-height: 40px;
-    padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
-  }
-  .title { font-weight: 700; letter-spacing: 0.06em; color: var(--accent); }
-  .ver { color: var(--muted); font-size: 12px; }
   main { flex: 1; display: flex; min-height: 0; }
   .items { width: 210px; background: var(--panel); border-right: 1px solid var(--border); min-height: 0; }
   .canvas-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -193,7 +191,6 @@
   .notice { color: var(--accent); max-width: 40ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .x { border: 0; background: none; padding: 2px 6px; color: var(--muted); }
   .settings-slot { width: 320px; background: var(--panel); border-left: 1px solid var(--border); overflow-y: auto; }
-  .settings-slot:empty { display: none; }
 
   .modal-bg { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: grid; place-items: center; z-index: 10; }
   .modal {
