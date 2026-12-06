@@ -1,0 +1,17 @@
+[package]
+name = "watchdog"
+version = "0.1.0"
+edition = "2021"
+description = "Separate process that shuts the laser down if the OpenGalvo app dies."
+license = "MIT"
+
+[lib]
+name = "watchdog"
+
+[[bin]]
+name = "opengalvo-watchdog"
+path = "src/main.rs"
+
+[dependencies]
+dbk2jp = { path = "../dbk2jp" }
+serde_json = "1"
