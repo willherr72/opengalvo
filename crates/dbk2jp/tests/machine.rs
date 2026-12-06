@@ -149,6 +149,9 @@ fn bad_parameters_are_refused_before_any_write() {
     p.speed_mm_s = -5.0;
     assert!(m.mark_segments(&segs(), &p, &stop).is_err(), "negative speed");
     assert!(m.mark_segments(&[], &params(40.0), &stop).is_err(), "no segments");
+    for bad in [((f64::NAN, 0.0), (1.0, 0.0)), ((0.0, 0.0), (1.0, f64::NAN)), ((0.0, f64::INFINITY), (1.0, 0.0))] {
+        assert!(m.mark_segments(&[bad], &params(40.0), &stop).is_err(), "non-finite coordinate");
+    }
     assert_eq!(log.lock().unwrap().len(), before);
 }
 
@@ -161,6 +164,7 @@ struct Probe {
     ep2_seen: usize,
     fail_after: Option<usize>,
     stop_after: Option<(usize, Arc<AtomicBool>)>,
+    times: Option<Arc<Mutex<Vec<(std::time::Instant, Vec<u8>)>>>>,
 }
 
 impl Transport for Probe {
@@ -179,6 +183,9 @@ impl Transport for Probe {
                 ok = false;
             }
             self.ep2_seen += 1;
+            if let Some(t) = &self.times {
+                t.lock().unwrap().push((std::time::Instant::now(), payload.to_vec()));
+            }
             if let Some((n, flag)) = &self.stop_after {
                 if self.ep2_seen == *n {
                     flag.store(true, Ordering::SeqCst);
@@ -207,7 +214,7 @@ type Attempts = Arc<Mutex<Vec<(u8, Vec<u8>, bool)>>>;
 
 fn probe(fail_after: Option<usize>, stop_after: Option<(usize, Arc<AtomicBool>)>) -> (Board, Attempts) {
     let attempts: Attempts = Arc::new(Mutex::new(Vec::new()));
-    let t = Probe { attempts: attempts.clone(), last_cmd: vec![], ep2_seen: 0, fail_after, stop_after };
+    let t = Probe { attempts: attempts.clone(), last_cmd: vec![], ep2_seen: 0, fail_after, stop_after, times: None };
     (Board::with_transport(Box::new(t)), attempts)
 }
 
@@ -342,4 +349,45 @@ fn prototype_json_round_trips() {
     assert_eq!(serde_json::from_str::<MachineConfig>(&s).unwrap(), c);
     assert!(MachineConfig::from_prototype_json("[1]").is_err());
     assert!(MachineConfig::from_prototype_json("{\"field_mm\":\"x\"}").is_err());
+}
+
+#[test]
+fn stream_is_paced_and_drained_before_silence() {
+    // Real time on purpose (~4 s): checks that no chunk runs more than chunk_s ahead
+    // of the board and that laser_off waits for the whole job plus the 0.3 s tail.
+    type Times = Arc<Mutex<Vec<(std::time::Instant, Vec<u8>)>>>;
+    let times: Times = Arc::new(Mutex::new(Vec::new()));
+    let attempts: Attempts = Arc::new(Mutex::new(Vec::new()));
+    let t = Probe {
+        attempts,
+        last_cmd: vec![],
+        ep2_seen: 0,
+        fail_after: None,
+        stop_after: None,
+        times: Some(times.clone()),
+    };
+    let mut m = Machine::open(Board::with_transport(Box::new(t)), MachineConfig::default()).unwrap();
+    let chunk_s = 0.05;
+    m.set_pacing(1.0, chunk_s);
+    // 32 collinear 5 mm segments at 100 mm/s: 50 ms each (Job caps one vector at 65 ms), 1.6 s of vectors, one chunk per segment.
+    let segs: Vec<_> = (0..32).map(|i| ((-80.0 + 5.0 * i as f64, 0.0), (-75.0 + 5.0 * i as f64, 0.0))).collect();
+    let p = MarkParams { power_pct: 40.0, speed_mm_s: 100.0, freq_khz: 30.0 };
+    let start = MachineConfig::default().field().to_counts(-80.0, 0.0, false).unwrap();
+    let hdr = tbk_dpss().mark_header(0x66, 30.0, start);
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let r = m.mark_segments(&segs, &p, &AtomicBool::new(false)).unwrap();
+    assert!(!r.stopped);
+    let w = times.lock().unwrap();
+    let h = w.iter().position(|(_, b)| *b == hdr).expect("header written");
+    let t_hdr = w[h].0;
+    let o = h + w[h..].iter().position(|(_, b)| *b == off).expect("laser_off after the job");
+    let chunks = &w[h + 1..o];
+    assert_eq!(chunks.len(), 32);
+    for (i, (t, _)) in chunks.iter().enumerate() {
+        let need = i as f64 * 0.05 - chunk_s - 0.01;
+        let got = t.duration_since(t_hdr).as_secs_f64();
+        assert!(got >= need, "chunk {i} written at {got:.3}s, needs >= {need:.3}s");
+    }
+    let gap = w[o].0.duration_since(t_hdr).as_secs_f64();
+    assert!(gap >= 1.6 + 0.3, "laser_off {gap:.3}s after the header; the job takes 1.6 s plus the 0.3 s tail");
 }

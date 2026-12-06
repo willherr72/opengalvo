@@ -216,6 +216,10 @@ impl Machine {
         }
         let mut segs = Vec::with_capacity(segs_mm.len());
         for (i, (a, b)) in segs_mm.iter().enumerate() {
+            // NaN would slip past the field check and become (0, 0).
+            if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
+                return Err(format!("segment {i} has a non-finite coordinate"));
+            }
             let ca = self.job.mm(a.0, a.1, false).map_err(|e| format!("segment {i} start: {e}"))?;
             let cb = self.job.mm(b.0, b.1, false).map_err(|e| format!("segment {i} end: {e}"))?;
             segs.push((ca, cb));
@@ -249,6 +253,8 @@ impl Machine {
         self.job.board.write_data(&header).map_err(|e| e.to_string())?;
 
         let opts = PathOpts { delay: 100, jump_speed: 600, jump_delay: 300, ..Default::default() };
+        // Pacing clock starts once the header is on the wire, like the Python `mark`.
+        let t_stream = Instant::now();
         let (mut vectors, mut total_us, mut stopped) = (0usize, 0u64, false);
         let mut i = 0;
         while i < segs.len() {
@@ -266,11 +272,23 @@ impl Machine {
             vectors += e.commands;
             total_us += e.us;
             i = j;
+            // Job paces at ~92 % of each chunk, so the backlog would grow without
+            // bound: hold the queue to about one chunk of vector time.
+            let wait = total_us as f64 * 1e-6 - self.chunk_s - t_stream.elapsed().as_secs_f64();
+            if wait > 0.0 && self.nap(wait, Some(stop)) {
+                stopped = true;
+                break;
+            }
         }
-        if !stopped {
-            // The job paces at ~92 % of its own duration; let the queue drain.
-            let remaining = total_us as f64 * 1e-6 - t0.elapsed().as_secs_f64();
-            stopped = self.nap(remaining.max(0.0) + 0.3, Some(stop));
+        // Let the queue empty before silencing, so laser_off never lands behind
+        // live vectors. A stop only bounds the wait to the capped backlog.
+        let backlog = (total_us as f64 * 1e-6 - t_stream.elapsed().as_secs_f64()).max(0.0);
+        if stopped {
+            self.nap(backlog.min(self.chunk_s), None);
+        } else if self.nap(backlog + 0.3, Some(stop)) {
+            stopped = true;
+            let backlog = (total_us as f64 * 1e-6 - t_stream.elapsed().as_secs_f64()).max(0.0);
+            self.nap(backlog.min(self.chunk_s), None);
         }
         let seconds = t0.elapsed().as_secs_f64();
         self.job.laser_off();
