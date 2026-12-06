@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,6 +22,12 @@ pub const WATCHDOG_MSG: &str = if cfg!(debug_assertions) {
 };
 const RED_SPEED_MM_S: f64 = 400.0;
 const ORIENT_MAX: Duration = Duration::from_secs(20);
+/// How often an idle, connected board is asked whether it is still there.
+const PING_EVERY: Duration = Duration::from_secs(1);
+/// Consecutive unanswered pings before the board counts as lost (one missed
+/// reply can be a hiccup; an unplugged board fails every time).
+const PING_MISSES: u32 = 2;
+const LOST_MSG: &str = "Connection to the laser was lost (USB unplugged or laser powered off). Plug it back in and press Connect.";
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind")]
@@ -182,6 +188,7 @@ impl Device {
             emit,
             progress_tx: ptx,
             progress_ctx: Arc::new(Mutex::new((0, 0))),
+            ping_misses: 0,
         };
         let handle = std::thread::spawn(move || {
             worker.run();
@@ -314,6 +321,8 @@ struct Worker {
     progress_tx: Sender<DeviceEvent>,
     /// (current pass, total passes) for progress events.
     progress_ctx: Arc<Mutex<(usize, usize)>>,
+    /// Unanswered idle pings in a row.
+    ping_misses: u32,
 }
 
 impl Worker {
@@ -321,6 +330,16 @@ impl Worker {
         loop {
             let env = match self.pending.take() {
                 Some(c) => c,
+                // Connected and idle: wake up now and then to check the board
+                // is still there, so an unplug shows up without a command.
+                None if self.machine.is_some() => match self.rx.recv_timeout(PING_EVERY) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.ping();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
                 None => match self.rx.recv() {
                     Ok(c) => c,
                     Err(_) => break,
@@ -336,6 +355,21 @@ impl Worker {
             self.release_job();
         }
         self.drop_machine(true);
+    }
+
+    /// Idle liveness check: after `PING_MISSES` unanswered status queries in a
+    /// row the board is treated as unplugged and the UI is told.
+    fn ping(&mut self) {
+        let alive = catch_unwind(AssertUnwindSafe(|| self.machine.as_mut().map_or(true, |m| m.ping()))).unwrap_or(false);
+        if alive {
+            self.ping_misses = 0;
+            return;
+        }
+        self.ping_misses += 1;
+        if self.ping_misses >= PING_MISSES {
+            self.ping_misses = 0;
+            self.usb_fail(LOST_MSG.to_string(), Vec::new());
+        }
     }
 
     fn emit(&self, ev: DeviceEvent) {
@@ -504,6 +538,7 @@ impl Worker {
                     let _ = tx.send(DeviceEvent::Progress { sent_s: p.sent_s, total_s: p.total_s, pass, passes });
                 })));
                 self.machine = Some(m);
+                self.ping_misses = 0;
                 self.set(|s| {
                     s.connected = true;
                     s.activity = Activity::Idle;
@@ -879,6 +914,23 @@ mod tests {
         let errs = r.errors();
         assert!(errs.iter().any(|m| m.contains("Power-cycle")), "shutdown warning must reach the Error: {errs:?}");
         assert!(!r.dev.quit_and_join(Duration::from_secs(10)), "a failed disarm means no bye to the watchdog");
+    }
+
+    #[test]
+    fn unplug_while_idle_is_noticed() {
+        let r = rig();
+        r.ready();
+        r.failing.store(true, Ordering::SeqCst);
+        // No command: the idle thread must notice on its own.
+        r.wait("disconnected", |_| !r.dev.status().connected);
+        assert_eq!(r.dev.status().activity, Activity::Idle);
+        let errs = r.errors();
+        assert!(errs.iter().any(|m| m.contains("was lost")), "the user is told why: {errs:?}");
+        // Plugged back in: Connect works again.
+        r.failing.store(false, Ordering::SeqCst);
+        r.dev.send(Cmd::Connect).unwrap();
+        r.wait("reconnected", |_| r.dev.status().connected);
+        let _ = r.dev.quit_and_join(Duration::from_secs(10));
     }
 
     #[test]

@@ -149,6 +149,12 @@ impl Machine {
         wrote
     }
 
+    /// Cheap liveness check for an idle machine: the board answers a status
+    /// query. False when it is unplugged, powered off or not answering.
+    pub fn ping(&mut self) -> bool {
+        self.job.status().is_some()
+    }
+
     /// Latch a zero pump setpoint (no-op for profiles that need no arming).
     pub fn disarm(&mut self) -> Result<(), String> {
         let mut first_err = None;
