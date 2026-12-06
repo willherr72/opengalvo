@@ -15,3 +15,5 @@ prototype/out/
 Thumbs.db
 .idea/
 .vscode/
+src-tauri/gen/
+src-tauri/binaries/

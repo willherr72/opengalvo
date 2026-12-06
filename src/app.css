@@ -1,0 +1,13 @@
+:root {
+  --bg: #0f1114;
+  --panel: #171a1f;
+  --border: #272c34;
+  --text: #d8dde6;
+  --muted: #7d8695;
+  --accent: #3ddc84;
+  color-scheme: dark;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font-size: 14px; overflow: hidden; }
