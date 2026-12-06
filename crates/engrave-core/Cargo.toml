@@ -1,0 +1,9 @@
+[package]
+name = "engrave-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust geometry, hatch fill and path ordering for OpenGalvo."
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
