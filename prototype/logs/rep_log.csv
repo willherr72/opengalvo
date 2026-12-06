@@ -1,0 +1,13 @@
+when,state,setting,line_y_mm,reading
+2026-12-05T21:44:13,1,"CO2 code, byte 0x00, duty 50  (state 2 again)",-30.0,
+2026-12-05T21:44:18,2,"CO2 code, byte 0xFF, duty 50",-33.0,
+2026-12-05T21:44:23,3,"CO2 code, byte 0x00, duty 50  (repeat)",-36.0,
+2026-12-05T21:44:27,4,"CO2 code, byte 0x40, duty 50",-39.0,
+2026-12-05T21:44:31,5,"CO2 code, byte 0x80, duty 50",-42.0,
+2026-12-05T21:44:35,6,"CO2 code, byte 0xC0, duty 50",-45.0,
+2026-12-05T21:44:39,7,"CO2 code, byte 0x00, duty 20",-48.0,
+2026-12-05T21:44:43,8,"CO2 code, byte 0x00, duty 80",-51.0,
+2026-12-05T21:44:47,9,"UV code, byte 0xCC, duty 50, analog 1600 (state 13 again)",-54.0,
+2026-12-05T21:44:53,10,"UV code, byte 0xCC, duty 50, no analog",-57.0,
+2026-12-05T21:44:57,11,"UV code, byte 0x00, duty 50, no analog",-60.0,
+2026-12-05T21:45:01,12,"CO2 code, byte 0x00, duty 50  (repeat, end)",-63.0,

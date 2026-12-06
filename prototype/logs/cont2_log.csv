@@ -1,0 +1,11 @@
+when,state,setting,line_y_mm,answer
+2026-12-05T22:28:39,1,"duty 50 (baseline, = last test)",-50.0,6.6 solid ly!
+2026-12-05T22:28:54,2,duty 80,-53.0,2.7 solid
+2026-12-05T22:29:06,3,"duty 100 (line held HIGH, no pulses)",-56.0,2.7 solid
+2026-12-05T22:29:17,4,duty 100 at 1 kHz,-59.0,2.7 solid
+2026-12-05T22:29:28,5,duty 50 + analog 2000,-62.0,2.7 solid
+2026-12-05T22:29:39,6,duty 50 + analog 4095,-65.0,2.7 solid
+2026-12-05T22:29:49,7,"duty 50, power byte 0xFF",-68.0,2.7 solid
+2026-12-05T22:30:00,8,duty 50 + OUT1 high,-71.0,2.7 solid
+2026-12-05T22:30:12,9,"duty 50, MO flag OFF",-74.0,2.5 off
+2026-12-05T22:30:23,10,"duty 50, BslApp flags 0x4100",-77.0,2.7 solid

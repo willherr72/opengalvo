@@ -1,0 +1,8 @@
+when,step,setting,line_y_mm,answer
+2026-12-05T23:25:24,1,"prime 1600, enable UV   (reproduce 11 -> 13)",-30.0,"worked, didnt see current or LY"
+2026-12-05T23:25:37,2,"enable UV again, NO new prime (does it stay latched?)",-33.0,no laser
+2026-12-05T23:25:51,3,"prime 0, enable UV      (should stay OFF)",-36.0,laser on 
+2026-12-05T23:26:04,4,"prime 800, enable UV",-39.0,laser on
+2026-12-05T23:26:15,5,"prime 2400, enable UV",-42.0,laser on 
+2026-12-05T23:26:29,6,"prime 3200, enable UV",-45.0,laser on
+2026-12-05T23:26:41,7,"prime 1600, enable with CO2 code instead",-48.0,laser on

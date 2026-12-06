@@ -1,0 +1,11 @@
+when,cell,x_mm,y_mm,setting,type,byte,duty,secs_after_out1,sgin,result
+2026-12-04T08:03:33,1,-10.0,25.0,"CO2 code, byte 0xCC, duty 10%",0x2200,0xCC,10,17,True,0
+2026-12-04T08:03:42,2,-5.0,25.0,"CO2 code, byte 0xCC, duty 10%",0x2200,0xCC,10,27,True,0
+2026-12-04T08:03:51,3,0.0,25.0,"CO2 code, byte 0xCC, duty 10%",0x2200,0xCC,10,36,True,0
+2026-12-04T08:03:59,4,5.0,25.0,"CO2 code, byte 0xCC, duty 10%",0x2200,0xCC,10,44,True,0
+2026-12-04T08:04:06,5,10.0,25.0,"CO2 code, byte 0xCC, duty 10%",0x2200,0xCC,10,52,True,0
+2026-12-04T08:04:14,6,-10.0,30.0,"CO2 code, byte 0xCC, duty 5%",0x2200,0xCC,5,60,True,0
+2026-12-04T08:04:23,7,-5.0,30.0,"CO2 code, byte 0xCC, duty 15%",0x2200,0xCC,15,69,True,0
+2026-12-04T08:04:30,8,0.0,30.0,"CO2 code, byte 0xCC, duty 20%",0x2200,0xCC,20,76,True,0
+2026-12-04T08:04:38,9,5.0,30.0,"CO2 code, byte 0xCC, duty 30%",0x2200,0xCC,30,84,True,0
+2026-12-04T08:04:51,10,10.0,30.0,"fiber code, byte 0xCC, duty 10%",0x1100,0xCC,10,92,True,0

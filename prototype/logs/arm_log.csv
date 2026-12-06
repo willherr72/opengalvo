@@ -1,0 +1,9 @@
+when,step,setting,line_y_mm,answer
+2026-12-05T23:29:49,1,"arm type 0x00 byte 0xCC, then enable UV (baseline)",-30.0,"no laser, current meter was off"
+2026-12-05T23:30:00,2,enable UV with NO arm (expect nothing),-34.0,"off, 2.7"
+2026-12-05T23:30:14,3,"arm with FIBER type 0x11 instead, then enable UV",-38.0,"on, 5.6"
+2026-12-05T23:30:23,4,"arm header only (no vectors run), then enable UV",-42.0,"off, 2.7"
+2026-12-05T23:30:31,5,"arm type 0x00 byte 0x00, then enable UV",-46.0,"off, 2.7"
+2026-12-05T23:30:43,6,"arm type 0x00 byte 0xFF, then enable UV",-50.0,"on, 6.6"
+2026-12-05T23:31:00,7,"arm, then 5 separate strokes with jumps between",-54.0,"on, didn't see current"
+2026-12-05T23:31:13,8,"arm, then 5 strokes with jumps, tickle ON",-58.0,on up to 5.6

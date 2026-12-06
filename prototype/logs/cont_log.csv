@@ -1,0 +1,7 @@
+when,state,setting,line_y_mm,answer
+2026-12-05T22:25:32,1,"CO2 code, byte 0x00, duty 50, continuous mark",-30.0,2.7 - didnt see the leds i'm sorry 
+2026-12-05T22:25:46,2,"CO2 code, byte 0xCC, duty 50, continuous mark",-33.0,2.
+2026-12-05T22:26:08,3,"CO2 code, byte 0x00, duty 50, continuous mark (repeat)",-36.0,2.7 solid ly
+2026-12-05T22:26:22,4,"CO2 code, tickle ON, parked, no marking",-39.0,2.7 off
+2026-12-05T22:26:35,5,"CO2 code, tickle ON + continuous mark, byte 0x00",-42.0,2.7 solid ly
+2026-12-05T22:26:47,6,"FIBER code + MO, byte 0xFF, duty 50, continuous mark",-45.0,2.5 no ly

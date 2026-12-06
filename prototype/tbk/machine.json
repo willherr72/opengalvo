@@ -1,0 +1,13 @@
+{
+  "field_mm": 208.0,
+  "calibrated": true,
+  "negate_x": false,
+  "negate_y": false,
+  "swap_xy": true,
+  "offset_mm": [
+    0.0,
+    0.0
+  ],
+  "freq_khz": 30,
+  "jump_speed_mm_s": 3000
+}
