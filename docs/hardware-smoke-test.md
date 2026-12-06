@@ -23,7 +23,8 @@ target\release\opengalvo-smoke.exe <command>
 `--config <path>` selects the machine file (default `prototype/tbk/machine.json`).
 Every command that fires prints power, speed and estimated time, then waits for
 you to type `FIRE`. Anything else cancels with nothing fired. `off` is always
-safe to run.
+safe to run. Any `WARNING:` line on stderr (or a non-zero exit) means a
+shutdown step failed: check the supply current and power-cycle the laser.
 
 ## Steps (in order)
 
@@ -40,14 +41,22 @@ safe to run.
    (about 2.6 A) afterwards.
    - Result: ______ (current while marking: ____ A, after: ____ A)
 
-4. **`square 40 500`, press Ctrl-C mid-square**: marking stops within 1 s and
-   the supply current returns to idle.
+4. **Stop test: `square 40 100 --at 30,-20`** (a fresh patch, so a partial
+   square is visible; about 5 s of marking in several chunks). Type `FIRE`,
+   wait until marking visibly starts (current up), then press Ctrl-C about 2 s
+   later. Pass = a partial square on the cardboard, supply current back to idle
+   within about 2 s of Ctrl-C (in-flight vector plus up to one chunk of queued
+   vectors must drain), and the printed report shows `vectors` greater than 0
+   with `STOPPED early`. A Ctrl-C during arming reports 0 vectors and does not
+   count as a pass: repeat it.
    - Result: ______ (time to stop: ____ s, current after: ____ A)
 
-5. **Kill test (no watchdog yet)**: run `line 20`, type `FIRE`, then after about
+5. **Kill test (no watchdog yet)**: run `line 20` (50 ms legs at 200 mm/s, about 20 s), type `FIRE`, then after about
    3 s kill the process from Task Manager (End task on `opengalvo-smoke.exe`).
    Record how long the supply current stays up and whether the mark continues
-   on the cardboard. Then run `off`. This measurement decides how urgent the
+   on the cardboard. If the supply current is still up 10 s after the kill,
+   run `off` immediately. Closing the console window also bypasses the stop
+   flag, the same as a kill. Then run `off`. This measurement decides how urgent the
    watchdog in Plan 3 is. It is expected and safe to do once, briefly.
    - Result: current stayed up ____ s; mark continued: yes / no
    - After `off`: current back to idle: yes / no

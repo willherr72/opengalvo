@@ -2,9 +2,9 @@
 //!
 //!   opengalvo-smoke [--config <machine.json>] <command>
 //!
-//!   status              read-only: unlocked, laser OK (SGIN), inputs
+//!   status              unlocked, laser OK (SGIN), inputs (may run the unlock sequence, which writes)
 //!   frame [secs]        red guide beam traces a 20 mm square at the centre (laser never fires)
-//!   square <pct> <spd>  FIRES: hatched 5 mm square at x +30 mm, 0.05 mm pitch
+//!   square <pct> <spd> [--at x,y]  FIRES: hatched 5 mm square (default centre +30,0), 0.05 mm pitch
 //!   line <secs>         FIRES: one unbroken lit run on a 10 mm line, for the kill test
 //!   off                 shutdown only: laser off, red off, pump disarmed
 //!
@@ -32,7 +32,7 @@ const HATCH_PITCH_MM: f64 = 0.05;
 const SQUARE_MM: f64 = 5.0;
 const SQUARE_CENTRE: (f64, f64) = (30.0, 0.0);
 const FRAME_MM: f64 = 20.0;
-const LINE_SPEED: f64 = 100.0;
+const LINE_SPEED: f64 = 200.0;
 const LINE_POWER: f64 = 40.0;
 const LINE_X: (f64, f64) = (30.0, 40.0);
 const LINE_Y: f64 = -10.0;
@@ -48,13 +48,15 @@ OPTIONS:
     -h, --help        show this help
 
 COMMANDS:
-    status                 read-only: unlocked, laser OK, inputs. Never fires.
+    status                 unlocked, laser OK, inputs. Never fires, but may run
+                           the unlock sequence (that writes to the board).
     frame [secs]           red guide beam traces a 20 mm square at the centre
                            for secs (default 10). The laser never fires.
-    square <power%> <mm/s> FIRES a hatched 5 mm square at x +30 mm
-                           (0.05 mm pitch, 30 kHz). Needs FIRE typed.
+    square <power%> <mm/s> [--at x,y]
+                           FIRES a hatched 5 mm square centred at x,y mm
+                           (default 30,0; 0.05 mm pitch, 30 kHz). Needs FIRE typed.
     line <secs>            FIRES one unbroken run back and forth over a 10 mm
-                           line at x +30..+40, y -10 mm (40 %, 100 mm/s) for
+                           line at x +30..+40, y -10 mm (40 %, 200 mm/s) for
                            secs. For the kill test. Needs FIRE typed.
     off                    shutdown only: laser off, red off, pump disarmed.
 
@@ -121,9 +123,23 @@ fn run_mark(m: &mut Machine, work: Work, power: f64, speed: f64, stop: &AtomicBo
         Work::Path(pts) => m.mark_path(pts, &p, stop),
     };
     m.shutdown();
+    let warned = report_warnings(m);
     let r = r?;
     println!("done: {} vectors, {:.2} s{}", r.vectors, r.seconds, if r.stopped { " (STOPPED early)" } else { "" });
-    Ok(())
+    warned
+}
+
+/// Print every driver warning to stderr; Err if there were any.
+fn report_warnings(m: &mut Machine) -> Result<(), String> {
+    let w = m.take_warnings();
+    for line in &w {
+        eprintln!("WARNING: {line}");
+    }
+    if w.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} warning(s): the laser may not be safe, check the supply current and power-cycle if in doubt", w.len()))
+    }
 }
 
 fn status() -> Result<(), String> {
@@ -161,6 +177,13 @@ fn real_main() -> Result<(), String> {
         cfg_path = args[i + 1].clone();
         args.drain(i..=i + 1);
     }
+    let mut at = SQUARE_CENTRE;
+    if let Some(i) = args.iter().position(|a| a == "--at") {
+        let v = args.get(i + 1).ok_or_else(|| usage_err("--at needs x,y"))?;
+        let parsed = v.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?)));
+        at = parsed.filter(|(x, y)| x.is_finite() && y.is_finite()).ok_or_else(|| usage_err("--at needs x,y in mm, e.g. --at 30,-20"))?;
+        args.drain(i..=i + 1);
+    }
     let Some(cmd) = args.first().cloned() else {
         return Err(usage_err("missing command"));
     };
@@ -193,6 +216,7 @@ fn real_main() -> Result<(), String> {
         "off" => match open_machine(&cfg_path) {
             Ok(mut m) => {
                 m.shutdown();
+                report_warnings(&mut m)?;
                 println!("shutdown done: laser off, red off, pump disarmed");
                 Ok(())
             }
@@ -201,8 +225,11 @@ fn real_main() -> Result<(), String> {
                 let board = Board::open(0).map_err(|e| e.to_string())?;
                 let mut j = Job::new(board, "fiber", None)?;
                 j.laser_off();
+                for w in std::mem::take(&mut j.warnings) {
+                    eprintln!("WARNING: {w}");
+                }
                 println!("bare laser-off sent");
-                Ok(())
+                Err("pump NOT disarmed: power-cycle the laser".into())
             }
         },
         "frame" => {
@@ -218,9 +245,11 @@ fn real_main() -> Result<(), String> {
                     stop.store(true, Ordering::SeqCst);
                 });
             }
-            let r = m.red_trace(&square, 200.0, &stop);
+            let r = m.red_trace(&square, 400.0, &stop);
             m.shutdown();
+            let warned = report_warnings(&mut m);
             r?;
+            warned?;
             println!("frame done");
             Ok(())
         }
@@ -229,9 +258,9 @@ fn real_main() -> Result<(), String> {
             if power > 100.0 {
                 return Err(usage_err("<power%> must be at most 100"));
             }
-            let segs = square_hatch(SQUARE_CENTRE, SQUARE_MM, HATCH_PITCH_MM);
+            let segs = square_hatch(at, SQUARE_MM, HATCH_PITCH_MM);
             let est = segs.iter().map(seg_len).sum::<f64>() / speed;
-            confirm_fire(power, speed, est, &format!("{SQUARE_MM} mm hatched square at x +30 mm, {} lines", segs.len()), &confirming)?;
+            confirm_fire(power, speed, est, &format!("{SQUARE_MM} mm hatched square at x {} mm, y {} mm, {} lines", at.0, at.1, segs.len()), &confirming)?;
             let mut m = open_machine(&cfg_path)?;
             run_mark(&mut m, Work::Segments(&segs), power, speed, &stop)
         }

@@ -56,7 +56,12 @@ pub struct Machine {
     chunk_s: f64,
     /// Something that needs `shutdown` has been programmed.
     dirty: bool,
+    /// Machine-level failures (shutdown steps) not yet reported to the caller.
+    warnings: Vec<String>,
 }
+
+/// Longest lit vector the 16-bit duration field can hold, in seconds.
+const MAX_LEG_S: f64 = 0.065535;
 
 impl Machine {
     /// Unlock the board (error if it does not report state 2, with nothing
@@ -69,7 +74,8 @@ impl Machine {
             return Err("board did not unlock: power-cycle the laser and retry".into());
         }
         let park = job.mm(0.0, 0.0, true)?;
-        let mut m = Machine { job, cfg, profile, park, time_scale: 1.0, chunk_s: 1.0, dirty: false };
+        let mut m = Machine { job, cfg, profile, park, time_scale: 1.0, chunk_s: 1.0, dirty: false, warnings: Vec::new() };
+        m.job.laser_off();
         m.disarm()?;
         Ok(m)
     }
@@ -80,6 +86,14 @@ impl Machine {
     pub fn set_pacing(&mut self, time_scale: f64, chunk_s: f64) {
         self.time_scale = time_scale.max(0.0);
         self.chunk_s = chunk_s.max(1e-6);
+    }
+
+    /// Drain every warning: the job's (e.g. laser-off could not be written) and
+    /// the machine's own (failed shutdown steps). Empty means nothing went wrong.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        let mut w = std::mem::take(&mut self.job.warnings);
+        w.append(&mut self.warnings);
+        w
     }
 
     pub fn config(&self) -> &MachineConfig {
@@ -223,6 +237,7 @@ impl Machine {
             segs.push((ca, cb));
         }
         let lens: Vec<f64> = segs_mm.iter().map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).collect();
+        self.check_legs(&lens, p.speed_mm_s)?;
         self.park = segs[0].0;
         self.start_mark(p, Work::Segments(&segs), &lens, stop)
     }
@@ -244,8 +259,24 @@ impl Machine {
             pts.push(self.job.mm(x, y, false).map_err(|e| format!("point {i}: {e}"))?);
         }
         let lens: Vec<f64> = points_mm.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).collect();
+        self.check_legs(&lens, p.speed_mm_s)?;
         self.park = pts[0];
         self.start_mark(p, Work::Path(&pts), &lens, stop)
+    }
+
+    /// Every leg is lit and its duration must fit the 16-bit field: refuse
+    /// rather than silently run faster than the requested speed.
+    fn check_legs(&self, lens_mm: &[f64], speed_mm_s: f64) -> Result<(), String> {
+        for (i, len) in lens_mm.iter().enumerate() {
+            if len / speed_mm_s > MAX_LEG_S {
+                return Err(format!(
+                    "segment {i} is {len:.2} mm at {speed_mm_s} mm/s = {:.0} ms, longer than the {:.1} ms one vector can hold:                      split the segment into shorter pieces or raise the speed",
+                    len / speed_mm_s * 1e3,
+                    MAX_LEG_S * 1e3
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn check_params(&self, p: &MarkParams) -> Result<(), String> {
@@ -278,7 +309,13 @@ impl Machine {
     fn run_mark(&mut self, work: Work, lens_mm: &[f64], p: &MarkParams, byte: u8, stop: &AtomicBool) -> Result<MarkReport, String> {
         let t0 = Instant::now();
         for b in self.profile.arm_sequence(byte) {
+            if stop.load(Ordering::SeqCst) {
+                return self.stopped_before_marking(t0);
+            }
             self.arm_pass(b)?;
+        }
+        if stop.load(Ordering::SeqCst) {
+            return self.stopped_before_marking(t0);
         }
         self.reset();
         let header = self.profile.mark_header(byte, p.freq_khz, self.park);
@@ -338,16 +375,31 @@ impl Machine {
         Ok(MarkReport { vectors, seconds, stopped })
     }
 
+    /// A stop arrived while arming: never write the mark header (it enables the
+    /// pump); silence and disarm straight away.
+    fn stopped_before_marking(&mut self, t0: Instant) -> Result<MarkReport, String> {
+        self.job.laser_off();
+        self.disarm()?;
+        self.dirty = false;
+        Ok(MarkReport { vectors: 0, seconds: t0.elapsed().as_secs_f64(), stopped: true })
+    }
+
     /// Silence everything: laser_off, red off, disarm. Every step is attempted
     /// whatever the earlier ones did, and nothing here can panic out.
     pub fn shutdown(&mut self) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.job.laser_off()));
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = self.red(false);
-        }));
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = self.disarm();
-        }));
+        let mut fails: Vec<String> = Vec::new();
+        match catch_unwind(AssertUnwindSafe(|| self.red(false))) {
+            Ok(Err(e)) => fails.push(format!("red beam off failed: {e}")),
+            Err(_) => fails.push("red beam off panicked".into()),
+            Ok(Ok(())) => {}
+        }
+        match catch_unwind(AssertUnwindSafe(|| self.disarm())) {
+            Ok(Err(e)) => fails.push(format!("pump disarm failed: {e}. Power-cycle the laser.")),
+            Err(_) => fails.push("pump disarm panicked. Power-cycle the laser.".into()),
+            Ok(Ok(())) => {}
+        }
+        self.warnings.extend(fails);
         self.dirty = false;
     }
 }

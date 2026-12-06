@@ -285,7 +285,7 @@ impl Machine {
   1. `status`: unlocked, laser OK. Pass = prints `unlocked: true`.
   2. `frame 10`: red square visible, about 20 mm.
   3. `square 40 500`: clean ablated square, supply current rises about +3 A while marking, back to idle (~2.6 A) after.
-  4. `square 40 500`, Ctrl-C mid-square: stops within 1 s, current back to idle.
-  5. Kill test, no watchdog yet: `line 20`, then kill the process from Task Manager after ~3 s. Record how long the supply current stays up and whether the mark continues. Then `off`. (This measurement decides how urgent Plan 3's watchdog is; it is expected and safe to run once, briefly.)
+  4. `square 40 100 --at 30,-20` (fresh patch, ~5 s), Ctrl-C ~2 s after marking visibly starts: partial square, current back to idle within ~2 s, report shows vectors > 0.
+  5. Kill test, no watchdog yet: `line 20`, then kill the process from Task Manager after ~3 s. Record how long the supply current stays up and whether the mark continues. If supply current is still up 10 s after the kill, run `off` immediately; closing the console window also bypasses the stop flag (same as a kill). Then `off`. (This measurement decides how urgent Plan 3's watchdog is; it is expected and safe to run once, briefly.)
 - [ ] **Step 4:** Commit: `feat: opengalvo-smoke CLI and hardware smoke checklist`.
 - [ ] **Step 5 (owner, at the machine):** Run the checklist; record results in the checklist file and commit. Plan 2 starts only after steps 1-4 pass.

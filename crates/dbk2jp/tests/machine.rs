@@ -91,8 +91,9 @@ fn open_disarms_first() {
     let (b, log) = unlocked();
     let mut m = Machine::open(b, MachineConfig::default()).unwrap();
     fast(&mut m);
-    let first = ep2(&log).into_iter().next().expect("open must disarm");
-    assert_eq!(first, tbk_dpss().arm_batch(0x00, park0()));
+    let all = ep2(&log);
+    assert_eq!(all[0], unhex_batch(&golden_ep2("laser_off")[0]), "open silences first");
+    assert_eq!(all[1], tbk_dpss().arm_batch(0x00, park0()), "then the first arm batch is arm(0x00)");
 }
 
 #[test]
@@ -106,7 +107,7 @@ fn mark_arms_marks_then_disarms() {
     assert_eq!(power_byte(40.0, &tbk_dpss()), 102);
     assert_eq!(
         labels(&log, skip),
-        ["A0", "L", "A0", "L", "A66", "L", "H", "V", "L", "A0", "L"]
+        ["L", "A0", "L", "A0", "L", "A66", "L", "H", "V", "L", "A0", "L"]
     );
 }
 
@@ -220,9 +221,9 @@ fn probe(fail_after: Option<usize>, stop_after: Option<(usize, Arc<AtomicBool>)>
 
 #[test]
 fn write_failure_still_shuts_down() {
-    // open = 2 EP2 writes, arm 0x00 = 2, arm 0x66 = 2, header = 1: writes 1..=7 succeed,
-    // the 8th (first vector chunk) fails and so does everything after it.
-    let (b, att) = probe(Some(7), None);
+    // open = 3 EP2 writes (laser_off, arm 0x00, laser_off), arm 0x00 = 2, arm 0x66 = 2, header = 1: writes 1..=8 succeed,
+    // the 9th (first vector chunk) fails and so does everything after it.
+    let (b, att) = probe(Some(8), None);
     let mut m = Machine::open(b, MachineConfig::default()).unwrap();
     fast(&mut m);
     let r = m.mark_segments(&segs(), &params(40.0), &AtomicBool::new(false));
@@ -231,7 +232,7 @@ fn write_failure_still_shuts_down() {
     let a = att.lock().unwrap();
     let ep2s: Vec<_> = a.iter().filter(|(ep, _, _)| *ep == 0x02).collect();
     let first_fail = ep2s.iter().position(|(_, _, ok)| !*ok).expect("a write must have failed");
-    assert_eq!(first_fail, 7);
+    assert_eq!(first_fail, 8);
     let off = unhex_batch(&golden_ep2("laser_off")[0]);
     let a0 = tbk_dpss().arm_batch(0x00, park0());
     let after: Vec<&Vec<u8>> = ep2s[first_fail + 1..].iter().map(|(_, b, _)| b).collect();
@@ -241,7 +242,7 @@ fn write_failure_still_shuts_down() {
 
 #[test]
 fn shutdown_attempts_every_step_when_everything_fails() {
-    let (b, att) = probe(Some(2), None); // open's disarm succeeds, then every EP2 write fails
+    let (b, att) = probe(Some(3), None); // open's silence+disarm succeed, then every EP2 write fails
     let mut m = Machine::open(b, MachineConfig::default()).unwrap();
     fast(&mut m);
     let n0 = att.lock().unwrap().len();
@@ -288,9 +289,9 @@ fn red_trace_never_enables_mo() {
 
 #[test]
 fn stop_flag_ends_mark_early_and_disarms() {
-    // writes: open 2, arm 0x00 2, arm 0x66 2, header 1, first chunk = 8th.
+    // writes: open 3, arm 0x00 2, arm 0x66 2, header 1, first chunk = 9th.
     let stop = Arc::new(AtomicBool::new(false));
-    let (b, att) = probe(None, Some((8, stop.clone())));
+    let (b, att) = probe(None, Some((9, stop.clone())));
     let mut m = Machine::open(b, MachineConfig::default()).unwrap();
     m.set_pacing(0.0, 0.001); // one segment per chunk
     let r = m.mark_segments(&segs(), &params(40.0), &stop).unwrap();
@@ -299,11 +300,11 @@ fn stop_flag_ends_mark_early_and_disarms() {
     let ep2s: Vec<&Vec<u8>> = a.iter().filter(|(ep, _, _)| *ep == 0x02).map(|(_, b, _)| b).collect();
     let off = unhex_batch(&golden_ep2("laser_off")[0]);
     let a0 = tbk_dpss().arm_batch(0x00, park0());
-    // 8 writes up to and including the first chunk, then laser_off, arm(0x00), laser_off.
-    assert_eq!(ep2s.len(), 8 + 3);
-    assert_eq!(*ep2s[8], off);
-    assert_eq!(*ep2s[9], a0);
-    assert_eq!(*ep2s[10], off);
+    // 9 writes up to and including the first chunk, then laser_off, arm(0x00), laser_off.
+    assert_eq!(ep2s.len(), 9 + 3);
+    assert_eq!(*ep2s[9], off);
+    assert_eq!(*ep2s[10], a0);
+    assert_eq!(*ep2s[11], off);
     assert_eq!(r.vectors, 2, "only the first segment was streamed (jump + line)");
 }
 
@@ -431,4 +432,64 @@ fn mark_path_refuses_bad_input_before_any_write() {
     assert!(m.mark_path(&[(0.0, 0.0), (f64::NAN, 0.0)], &params(40.0), &stop).is_err());
     assert!(m.mark_path(&[(0.0, 0.0), (500.0, 0.0)], &params(40.0), &stop).is_err());
     assert_eq!(log.lock().unwrap().len(), n);
+}
+
+#[test]
+fn shutdown_failures_are_reported_as_warnings() {
+    let (b, _att) = probe(Some(3), None); // open succeeds, then every EP2 write fails
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    assert!(m.take_warnings().is_empty(), "a clean open has no warnings");
+    m.shutdown();
+    let w = m.take_warnings();
+    assert!(w.iter().any(|l| l.contains("silence the laser")), "{w:?}");
+    assert!(w.iter().any(|l| l.contains("disarm")), "{w:?}");
+    assert!(m.take_warnings().is_empty(), "take_warnings drains");
+}
+
+#[test]
+fn clean_shutdown_has_no_warnings() {
+    let (b, _log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    m.shutdown();
+    assert!(m.take_warnings().is_empty());
+}
+
+#[test]
+fn leg_too_long_for_one_vector_is_refused_before_any_write() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let before = log.lock().unwrap().len();
+    let stop = AtomicBool::new(false);
+    let mut p = params(40.0);
+    p.speed_mm_s = 100.0;
+    let e = m.mark_segments(&[((0.0, 0.0), (20.0, 0.0))], &p, &stop).unwrap_err();
+    assert!(e.contains("split"), "{e}");
+    assert!(m.mark_path(&[(0.0, 0.0), (20.0, 0.0)], &p, &stop).is_err());
+    assert_eq!(log.lock().unwrap().len(), before, "no write of any kind");
+    // 10 mm at 200 mm/s = 50 ms fits.
+    p.speed_mm_s = 200.0;
+    m.mark_path(&[(0.0, 0.0), (10.0, 0.0)], &p, &stop).unwrap();
+}
+
+#[test]
+fn stop_during_arming_never_writes_the_mark_header() {
+    let (b, log) = unlocked();
+    let mut m = Machine::open(b, MachineConfig::default()).unwrap();
+    fast(&mut m);
+    let n0 = ep2(&log).len();
+    let r = m.mark_segments(&segs(), &params(40.0), &AtomicBool::new(true)).unwrap();
+    assert!(r.stopped && r.vectors == 0);
+    let new: Vec<Vec<u8>> = ep2(&log).into_iter().skip(n0).collect();
+    assert!(
+        !new.iter().any(|b| b.len() >= 4 && b[0..4] == [0x02, 0x11, 0x33, 0x00]),
+        "the pump-enable header must never be written"
+    );
+    let off = unhex_batch(&golden_ep2("laser_off")[0]);
+    let a0 = tbk_dpss().arm_batch(0x00, park0());
+    assert_eq!(new.first(), Some(&off));
+    assert!(new.contains(&a0), "disarmed");
+    assert_eq!(new.last(), Some(&off), "ends silenced");
 }
