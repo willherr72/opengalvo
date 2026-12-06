@@ -1,6 +1,8 @@
 //! Pure geometry for OpenGalvo engraving (millimetres, +Y up).
 pub mod fill;
 pub mod geom;
+pub mod raster;
 
 pub use fill::{hatch, order_runs};
 pub use geom::{rdp_closed, split_long, BBox, Pt, Shape, Transform};
+pub use raster::{trace_image, TraceOpts};
