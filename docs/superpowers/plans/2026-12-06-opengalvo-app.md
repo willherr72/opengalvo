@@ -8,7 +8,7 @@
 
 **Tech Stack:** Tauri 2.11 (`tauri`, `tauri-build`, `tauri-plugin-dialog`), Svelte 5, TypeScript, Vite, npm, `@tauri-apps/api` 2, `serde`, `serde_json`. Mirrors the owner's `OxidePlot` app layout (`C:/Users/WilliamHerr/Desktop/Code/OxidePlot`): root `package.json`, `index.html`, `vite.config.ts`, `svelte.config.js`, `tsconfig*.json`, `src/`, `src-tauri/`.
 
-**Spec:** `docs/superpowers/specs/2026-12-06-opengalvo-design.md`. Plans 1 (driver) and 2 (engine) are merged; this plan uses `dbk2jp::{Machine, MachineConfig, MarkParams, MarkReport, MarkProgress, profile::*}` and `engrave_core::{Shape, Transform, Item, MarkSettings, compile, Limits, CompiledJob, frame_loops, FrameMode, trace_image, TraceOpts, import_svg, text_shape, Fonts, test_grid, GridSpec, GridCell}`.
+**Spec:** `docs/superpowers/specs/2026-12-06-opengalvo-design.md`. Plans 1 (driver) and 2 (engine) are done; new since Plan 2's review: `Machine::check_runs`, `Machine::red_trace_counts`, `LaserProfile::arm_overhead_s()`, `Limits { field_mm, offset_mm, arm_overhead_s }`, `Pass { settings, runs, repeat }`. Both crates export a type named `Limits`: never glob-import both. Frame only items that `compile` accepts (red_trace clamps silently). This plan uses `dbk2jp::{Machine, MachineConfig, MarkParams, MarkReport, MarkProgress, profile::*}` and `engrave_core::{Shape, Transform, Item, MarkSettings, compile, Limits, CompiledJob, frame_loops, FrameMode, trace_image, TraceOpts, import_svg, text_shape, Fonts, test_grid, GridSpec, GridCell}`.
 
 ## Global Constraints
 
@@ -79,7 +79,7 @@ impl Store { pub fn new(dir: PathBuf) -> Self; pub fn machine(&self) -> MachineC
 #[derive(Serialize, Clone)] #[serde(tag = "kind")]
 pub enum Activity { Idle, Framing, DryRun, Firing { pass: usize, passes: usize }, Grid }
 #[derive(Serialize, Clone)] pub struct DeviceStatus { pub connected: bool, pub activity: Activity, pub watchdog: bool, pub message: Option<String>, pub profile: String }
-pub enum Cmd { Connect, Disconnect, Frame(Vec<Vec<Pt>>), StopFrame, DryRun(Vec<Vec<Pt>>), Fire(CompiledJob), Stop, Quit }
+pub enum Cmd { Connect, Disconnect, Frame(Vec<Vec<Pt>>), StopFrame, DryRun(Vec<Vec<Pt>>), Fire(CompiledJob), OrientTrace, Stop, Quit }
 pub struct Device { /* tx, status: Arc<Mutex<DeviceStatus>> */ }
 impl Device { pub fn spawn(store: Store, events: impl Fn(DeviceEvent) + Send + 'static, opener: Box<dyn Fn(&MachineConfig) -> Result<Machine, String> + Send>) -> Device;
               pub fn send(&self, c: Cmd) -> Result<(), String>; pub fn status(&self) -> DeviceStatus; }
@@ -89,7 +89,7 @@ pub struct Watchdog { /* Child + stdin */ }
 impl Watchdog { pub fn start(exe: &Path, config: &Path) -> Result<Watchdog, String>; pub fn alive(&mut self) -> bool; pub fn bye(self); }
 ```
 
-Rules the thread enforces: `Fire`/`DryRun` -> refused with `Error` if not connected or watchdog not alive; any new activity first stops framing; `Fire` runs each pass via `machine.mark_runs` with a shared `AtomicBool` stop that `Stop` sets; `Frame(loops)` replaces the current loops (restart `red_trace`); every activity ends with `Done` and `take_warnings()`; a USB error marks `connected = false`. `Quit` -> stop, `shutdown()`, then the thread exits. Tauri commands in `lib.rs`: `connect`, `disconnect`, `device_status`, `frame(loops)`, `stop_frame`, `dry_run(job)`, `fire(job)`, `stop`, `get_machine`, `save_machine`, `get_presets`, `save_presets`; events `device://status`, `device://progress`, `device://done`, `device://error`. The window close is intercepted (`on_window_event` CloseRequested -> `Quit`, wait for the thread, `Watchdog::bye`, then close). The watchdog exe is resolved next to the app exe (`opengalvo-watchdog[.exe]`), started at app start, restarted once if `alive()` turns false.
+Rules the thread enforces: `Fire`/`DryRun` -> refused with `Error` if not connected or watchdog not alive; any new activity first stops framing; `Fire` first calls `machine.check_runs(&pass.runs, &params)` on EVERY pass (refuse the whole job if any fails, before anything fires), then for each `Pass` runs `machine.mark_runs` **`pass.repeat` times** (each repeat is its own armed job; `Firing { pass, passes }` counts repeats: `passes` = sum of `repeat`), with a shared `AtomicBool` stop that `Stop` sets (the Tauri `stop` command sets the flag directly, not via the channel); `Frame(loops)` replaces the current loops (restart `red_trace`); every activity ends with `Done` and `take_warnings()`; a USB error marks `connected = false`. `Quit` -> stop, `shutdown()`, then the thread exits. Tauri commands in `lib.rs`: `connect`, `disconnect`, `device_status`, `frame(loops)`, `stop_frame`, `dry_run(items)`, `fire(items)` (the backend compiles `items` itself with `job_limits()`; the UI never sends a CompiledJob), `orient_trace`, `stop`, `get_machine`, `save_machine`, `get_presets`, `save_presets`; events `device://status`, `device://progress`, `device://done`, `device://error`. The window close is intercepted (`on_window_event` CloseRequested -> `Quit`, wait for the thread, `Watchdog::bye`, then close). The watchdog exe is resolved next to the app exe (`opengalvo-watchdog[.exe]`), started at app start, restarted once if `alive()` turns false.
 
 - [ ] **Step 1: Write the failing tests** (in `device.rs`, with an `opener` returning a `Machine` on a `dbk2jp` test transport that reports unlocked; expose a tiny fake via `#[cfg(test)]` helper that builds `Board::with_transport`)
   - fire without connect -> `Error`; fire with watchdog flag false -> `Error`
@@ -110,9 +110,10 @@ Rules the thread enforces: `Fire`/`DryRun` -> refused with `Error` if not connec
 - Produces Tauri commands (all `async`, run on a blocking thread):
   - `import_file(path: String, width_mm: f64) -> ItemDto` (PNG/JPG/BMP -> `trace_image`, SVG -> `import_svg`; `width_mm` applies to rasters; SVG keeps its own size)
   - `add_text(text: String, family: String, size_mm: f64) -> ItemDto`; `font_families() -> Vec<String>`
-  - `preview(items: Vec<Item>, field_mm: f64, arm_overhead_s: f64) -> PreviewDto { runs: Vec<Vec<Pt>>, estimate_s: f64, error: Option<String> }` (compiled hatch/outline runs for drawing; at most 200 000 runs returned, else `error`)
+  - `job_limits()` (backend helper, not a command): `Limits { field_mm, offset_mm, arm_overhead_s: profile.arm_overhead_s() }` from the stored `MachineConfig` and its profile.
+  - `preview(items: Vec<Item>) -> PreviewDto { runs: Vec<Vec<Pt>>, estimate_s: f64, error: Option<String> }` (compiled with `job_limits()`; hatch/outline runs for drawing; at most 200 000 runs returned, else `error`)
   - `frame_loops(items: Vec<Item>, outline: bool) -> Vec<Vec<Pt>>`
-  - `compile_job(items: Vec<Item>, field_mm: f64, arm_overhead_s: f64) -> CompiledJobDto` (what `fire` takes)
+  - `job_summary(items: Vec<Item>) -> JobSummaryDto { passes: Vec<{ power_pct, speed_mm_s, freq_khz, repeat, runs }>, estimate_s, error: Option<String> }` (for the Fire dialog; compiled with `job_limits()`)
   - `grid_items(spec: GridSpec) -> GridDto { items: Vec<Item>, cells: Vec<GridCell> }`
   - `save_project(path: String, project: Project)`, `open_project(path: String) -> Project` where `Project { version: u32 (=1), items: Vec<Item> }` (geometry embedded)
   - `ItemDto` = `Item` with a fresh `id` (uuid-like string from time + counter) and `name` = file stem / text.
@@ -141,7 +142,7 @@ Rules the thread enforces: `Fire`/`DryRun` -> refused with `Error` if not connec
 **Interfaces:**
 - `SettingsPanel`: for the selected item: power %, speed mm/s, frequency kHz (read-only when the profile range is a single value), passes, fill toggle, pitch mm, angle °, outline toggle; preset dropdown (apply), "Save as preset", "Delete preset". Defaults from `MarkSettings` default.
 - `TopBar`: Connect/Disconnect with status dot; watchdog indicator; **Frame** toggle (bbox / outline mode) that calls `frame(loops)` on toggle and re-sends loops 300 ms after any geometry change while active; **Dry run**; **Fire**; **Stop** (always enabled while an activity runs; Esc also stops); progress bar from `device://progress`; estimate from `preview`.
-- `FireDialog`: lists each pass (power, speed, passes) and the estimate, warnings from the profile (e.g. "TBK 958M: check the cooling fans before long jobs" when estimate > 60 s), a "Fire" button and Cancel; Fire calls `compile_job` then `fire`. Errors and `Done.warnings` show as toasts.
+- `FireDialog`: lists each pass (power, speed, passes) and the estimate, warnings from the profile (e.g. "TBK 958M: check the cooling fans before long jobs" when estimate > 60 s), a "Fire" button and Cancel; Fire shows `job_summary(items)` then calls `fire(items)`. Errors and `Done.warnings` show as toasts.
 - [ ] **Step 1:** Implement. **Step 2:** `npm run check` and `npm test` pass; `cargo build -p opengalvo-app`. **Step 3:** Manual check with `npm run tauri dev` and no board attached: connect shows a readable error, Fire disabled while disconnected, UI does not hang. Record in the report. **Step 4:** Commit `feat(ui): settings, presets, frame/dry-run/fire/stop flow`.
 
 ### Task 7: Machine settings, calibration wizard, test grid dialog
@@ -153,7 +154,7 @@ Rules the thread enforces: `Fire`/`DryRun` -> refused with `Error` if not connec
 **Interfaces:**
 - `MachineDialog`: field mm, swap XY, negate X/Y, offset X/Y mm, red port, profile (`tbk-dpss` / `fiber`, showing "unverified" for fiber); Save -> `save_machine`, device reconnects with the new config.
 - `calibrate.ts`: `calibrate(measuredMm: number, xArm: Dir, yArm: Dir): { field_mm, swap_xy, negate_x, negate_y }` — exact port of `prototype/tbk/tbk.py::cmd_calibrate` (orient half = `0x2000` counts, `field_mm = round(measured * 65536 / 0x4000, 3)`; `Dir = 'right'|'left'|'back'|'front'`; x_arm right/left -> no swap, negate_x = x_arm == 'left', negate_y = y_arm == 'front'; else swap_xy, negate_x = y_arm == 'left', negate_y = x_arm == 'front').
-- `CalibrateWizard`: step 1 "Trace" (device `OrientTrace` for 20 s: square of ±0x2000 counts + long arm toward board +X, short arm toward +Y, ignoring field settings), step 2 enter measured side + where each arm points, step 3 shows the result and saves it.
+- `CalibrateWizard`: step 1 "Trace" (device `OrientTrace` for 20 s via `machine.red_trace_counts(loops, 200, stop)`: square of ±0x2000 counts around 0x8000 + long arm toward board +X, short arm toward +Y, ignoring field settings), step 2 enter measured side + where each arm points, step 3 shows the result and saves it.
 - `GridDialog`: powers, speeds (comma lists), cell mm, pitch, centre; shows the legend table; "Frame grid", "Fire grid" (same confirm dialog; the grid items are fired as a job, not added to the canvas).
 - [ ] **Step 1: Write the failing tests** (`calibrate.test.ts`): the owner's real result `calibrate(52, 'back', 'right')` == `{ field_mm: 208, swap_xy: true, negate_x: false, negate_y: false }`; `('right','back')` -> no swap, no negation; `('left','front')` -> negate both.
 - [ ] **Step 2:** fails. **Step 3:** implement. **Step 4:** `npm test`, `npm run check`, `cargo test -p opengalvo-app` pass. **Step 5:** commit `feat(ui): machine settings, calibration wizard, test grid`.
