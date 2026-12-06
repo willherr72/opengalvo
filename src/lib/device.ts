@@ -101,6 +101,17 @@ export function closeAllModals(): boolean {
   return true
 }
 
+/**
+ * Esc: always stop (harmless when idle, and it cancels a job that is still
+ * compiling after Fire was confirmed), then close every open modal. Does
+ * nothing when another handler already consumed the key.
+ */
+export function onEscape(e: Pick<KeyboardEvent, 'key' | 'defaultPrevented' | 'preventDefault'>, stop: () => void): void {
+  if (e.key !== 'Escape' || e.defaultPrevented) return
+  stop()
+  if (closeAllModals()) e.preventDefault()
+}
+
 /** Close the topmost modal; returns false when none was open. */
 export function closeTopModal(): boolean {
   const c = modalClosers[modalClosers.length - 1]

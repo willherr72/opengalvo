@@ -17,13 +17,16 @@
   let working = $state(false)
   let machineOpen = $state(false)
   let gridOpen = $state(false)
+  /** Connect sent; waiting for the device to report connected or an error. */
+  let connecting = $state(false)
+  let connectTimer: ReturnType<typeof setTimeout> | undefined
 
   const st = $derived(app.status)
   const connected = $derived(st?.connected ?? false)
   const kind = $derived(st?.activity.kind ?? 'Idle')
   const active = $derived(kind !== 'Idle')
   const profile = $derived(st?.profile ?? app.machine.profile)
-  const canMark = $derived(connected && (st?.watchdog ?? false) && kind === 'Idle' && app.items.some((i) => i.visible))
+  const canMark = $derived(connected && (st?.watchdog ?? false) && kind === 'Idle' && app.items.some((i) => i.visible) && !machineOpen)
   const markWhy = $derived(
     !connected
       ? 'Connect to the laser first'
@@ -31,6 +34,8 @@
         ? 'Safety watchdog is not running; firing and dry runs are disabled'
         : kind !== 'Idle'
           ? 'Another activity is running'
+          : machineOpen
+            ? 'Close the machine settings first'
           : !app.items.some((i) => i.visible)
             ? 'Nothing visible to mark'
             : '',
@@ -56,6 +61,7 @@
         },
         error: (m) => {
           progress = null
+          endConnecting()
           framing = false
           frameSeq++
           clearTimeout(timer)
@@ -73,7 +79,12 @@
   $effect(() => {
     const k = kind
     if (k === 'Idle') progress = null
-    if (framing && (k === 'DryRun' || k === 'Firing' || k === 'Grid' || (!connected && k === 'Idle'))) framing = false
+    if (framing && (k === 'DryRun' || k === 'Firing' || (!connected && k === 'Idle'))) framing = false
+  })
+
+  // Connecting ends when the device reports connected (or on an error event).
+  $effect(() => {
+    if (connected) endConnecting()
   })
 
   // ---- framing ----
@@ -131,8 +142,23 @@
     }
   }
 
+  function endConnecting() {
+    connecting = false
+    clearTimeout(connectTimer)
+  }
+
   async function doConnect() {
-    await run(() => (connected ? dev.disconnect() : dev.connect()))
+    if (connected) return void (await run(() => dev.disconnect()))
+    connecting = true
+    clearTimeout(connectTimer)
+    // Fallback so the button never stays stuck if no event arrives.
+    connectTimer = setTimeout(endConnecting, 20000)
+    try {
+      await dev.connect()
+    } catch (e) {
+      endConnecting()
+      toast('error', errText(e))
+    }
   }
 
   async function dryRun() {
@@ -168,10 +194,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key !== 'Escape' || e.defaultPrevented) return
-    // Stop first when anything runs; the same press also closes open modals.
-    if (active || framing) void stopAll()
-    if (dev.closeAllModals()) e.preventDefault()
+    dev.onEscape(e, () => void stopAll())
   }
 </script>
 
@@ -182,9 +205,9 @@
   <span class="ver">v{version}</span>
   <span class="sep"></span>
 
-  <button onclick={doConnect} disabled={working || (active && connected)} title={st?.message ?? ''}>
-    <span class="dot" class:on={connected} class:err={!connected && !!st?.message}></span>
-    {connected ? 'Disconnect' : 'Connect'}
+  <button onclick={doConnect} disabled={working || connecting || (active && connected)} title={st?.message ?? ''}>
+    <span class="dot" class:on={connected} class:err={!connected && !connecting && !!st?.message}></span>
+    {connecting ? 'Connecting…' : connected ? 'Disconnect' : 'Connect'}
   </button>
   <span class="wd" class:ok={st?.watchdog} title={st?.watchdog ? 'Safety watchdog running' : 'Safety watchdog not running'}>
     <span class="dot" class:on={st?.watchdog} class:err={!st?.watchdog}></span> Watchdog
@@ -203,10 +226,11 @@
   </select>
   <button onclick={dryRun} disabled={!canMark || working} title={markWhy || 'Trace the actual job path with the red pointer'}>Dry run</button>
   <button class="fire" onclick={askFire} disabled={!canMark || working} title={markWhy || 'Fire the laser (asks for confirmation)'}>Fire</button>
-  <button class="stop" onclick={stopAll} disabled={!active && !framing} title="Stop (Esc)">Stop</button>
+  <button class="stop" onclick={stopAll} title="Stop (Esc)">Stop</button>
   <span class="sep"></span>
   <button onclick={() => (gridOpen = true)}>Test grid…</button>
-  <button onclick={() => (machineOpen = true)}>Machine…</button>
+  <button onclick={() => (machineOpen = !pending)} disabled={!!pending}
+    title={pending ? 'Answer the fire confirmation first' : 'Machine settings and calibration'}>Machine…</button>
 
   {#if progress && kind === 'Firing'}
     <div class="prog" title="Pass {progress.pass} of {progress.passes}">

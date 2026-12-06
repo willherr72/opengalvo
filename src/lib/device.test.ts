@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { closeTopModal, confirmedItems, modalOpen, pendingFire, fmtTime, freqRange, pushModal } from './device'
+import { closeTopModal, confirmedItems, modalOpen, onEscape, pendingFire, fmtTime, freqRange, pushModal } from './device'
 
 describe('device helpers', () => {
   it('formats m:ss', () => {
@@ -34,5 +34,25 @@ describe('device helpers', () => {
     a()
     expect(closeTopModal()).toBe(false)
     expect(log).toEqual(['b', 'a'])
+  })
+  it('Esc always stops, even when idle and with no modal open', () => {
+    let stops = 0
+    let prevented = false
+    const key = (k: string, defaultPrevented = false) => ({ key: k, defaultPrevented, preventDefault: () => (prevented = true) })
+    onEscape(key('Escape'), () => stops++)
+    expect(stops).toBe(1)
+    expect(prevented).toBe(false)
+    onEscape(key('a'), () => stops++)
+    onEscape(key('Escape', true), () => stops++)
+    expect(stops).toBe(1)
+  })
+  it('Esc stops and closes open modals in the same press', () => {
+    const log: string[] = []
+    let prevented = false
+    const close = pushModal(() => log.push('closed'))
+    onEscape({ key: 'Escape', defaultPrevented: false, preventDefault: () => (prevented = true) }, () => log.push('stop'))
+    close()
+    expect(log).toEqual(['stop', 'closed'])
+    expect(prevented).toBe(true)
   })
 })

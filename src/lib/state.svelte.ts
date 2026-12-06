@@ -110,9 +110,18 @@ export async function initState(): Promise<() => void> {
   try {
     app.machine = await invoke<MachineConfig>('get_machine')
     app.presets = await invoke<Preset[]>('get_presets')
-    app.status = await invoke<DeviceStatus>('device_status')
+    const s = await invoke<DeviceStatus>('device_status')
+    // A device://status event that arrived meanwhile is newer: keep it.
+    if (app.status === null) app.status = s
   } catch (e) {
     notify(errText(e))
   }
+  // Re-poll once: catches a status emitted before the listener was attached.
+  const repoll = setTimeout(() => {
+    invoke<DeviceStatus>('device_status')
+      .then((s) => (app.status = s))
+      .catch(() => {})
+  }, 3000)
+  offs.push(() => clearTimeout(repoll))
   return () => offs.forEach((f) => f())
 }

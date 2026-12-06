@@ -51,7 +51,6 @@ export type Activity =
   | { kind: 'Framing' }
   | { kind: 'DryRun' }
   | { kind: 'Firing'; pass: number; passes: number }
-  | { kind: 'Grid' }
 
 export interface DeviceStatus {
   connected: boolean
