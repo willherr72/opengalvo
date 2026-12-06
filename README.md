@@ -3,7 +3,7 @@
 Free desktop software for galvo laser markers, with no vendor software.
 
 **Status: in development.** The desktop app is being built (Tauri: Rust core +
-React UI). What works today is the Python prototype in [`prototype/`](prototype/),
+Svelte UI). The Rust driver and smoke-test CLI are done; also available is the Python prototype in [`prototype/`](prototype/),
 which was used to bring the hardware up and is the reference for everything the
 app does.
 

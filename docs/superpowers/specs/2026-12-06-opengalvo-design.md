@@ -147,7 +147,7 @@ Cargo workspace + Tauri app in one repo:
   design changes.
 - `crates/watchdog`: the sidecar helper (see Safety design). Tiny, depends only
   on `dbk2jp`'s shutdown path.
-- `ui/`: React + TypeScript (Vite). Canvas editor for the field (SVG-based
+- `ui/` (Vite project at the repo root, `src/`): **Svelte 5** + TypeScript (Vite, npm), matching the owner's other Tauri apps (changed from React on 2026-12-06). Canvas editor for the field (SVG-based
   render), side panels for items, settings and presets, a top bar with device
   status, Frame, Dry run, Fire, Stop.
 
