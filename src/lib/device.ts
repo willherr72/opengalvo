@@ -35,6 +35,12 @@ export function freqRange(profile: string): [number, number] {
   return FREQ_RANGES[profile] ?? [1, 1000]
 }
 
+/** True when a window's own "framing" flag must drop: the laser was lost
+ *  (unplugged or powered off) or a dry run or fire has taken the galvo. */
+export function frameEnded(kind: string, connected: boolean): boolean {
+  return !connected || kind === 'DryRun' || kind === 'Firing'
+}
+
 export const connect = () => invoke<void>('connect')
 export const disconnect = () => invoke<void>('disconnect')
 export const frameLoops = (items: Item[], outline: boolean) =>

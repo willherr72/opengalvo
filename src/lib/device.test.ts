@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { closeTopModal, confirmedItems, modalOpen, onEscape, pendingFire, fmtTime, freqRange, pushModal } from './device'
+import { closeTopModal, confirmedItems, frameEnded, modalOpen, onEscape, pendingFire, fmtTime, freqRange, pushModal } from './device'
 
 describe('device helpers', () => {
+  it('a local frame flag drops when the laser is lost or a job takes the galvo', () => {
+    expect(frameEnded('Framing', true)).toBe(false)
+    expect(frameEnded('Idle', true)).toBe(false)
+    expect(frameEnded('Idle', false)).toBe(true)
+    expect(frameEnded('Framing', false)).toBe(true)
+    expect(frameEnded('DryRun', true)).toBe(true)
+    expect(frameEnded('Firing', true)).toBe(true)
+  })
   it('formats m:ss', () => {
     expect(fmtTime(0)).toBe('0:00')
     expect(fmtTime(75.4)).toBe('1:15')

@@ -30,6 +30,12 @@
   // The dialog stays open under the confirm dialog; Esc closes both.
   $effect(() => dev.pushModal(close))
 
+  // An unplug (or a job started elsewhere) ends the frame without this
+  // dialog's buttons: drop the flag so the button doesn't claim it's framing.
+  $effect(() => {
+    if (framing && dev.frameEnded(kind, connected)) framing = false
+  })
+
   function close() {
     if (framing) void dev.stopFrame().catch(() => {})
     framing = false

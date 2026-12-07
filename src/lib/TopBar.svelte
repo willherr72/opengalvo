@@ -79,7 +79,7 @@
   $effect(() => {
     const k = kind
     if (k === 'Idle') progress = null
-    if (framing && (k === 'DryRun' || k === 'Firing' || (!connected && k === 'Idle'))) framing = false
+    if (framing && dev.frameEnded(k, connected)) framing = false
   })
 
   // Connecting ends when the device reports connected (or on an error event).
